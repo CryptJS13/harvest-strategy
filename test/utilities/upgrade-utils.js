@@ -23,6 +23,12 @@ async function resetForkTo(blockNumber) {
   });
 }
 
+// Put the fork back where hardhat.config.js puts it, so test files that run later in the
+// same `npx hardhat test` invocation are not silently left at the upgrade test's block.
+async function restoreConfiguredFork() {
+  await resetForkTo(hre.config.networks.hardhat.forking.blockNumber);
+}
+
 async function fund(account) {
   await hre.network.provider.send("hardhat_setBalance", [account, "0x56BC75E2D63100000"]); // 100 ETH
 }
@@ -59,6 +65,8 @@ async function giveToken(token, holder, to, amount) {
 
 module.exports = {
   resetForkTo,
+  restoreConfiguredFork,
+  fund,
   loadLive,
   scheduleAndUpgrade,
   giveToken,

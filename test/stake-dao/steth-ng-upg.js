@@ -12,6 +12,7 @@ stakeDaoUpgradeSuite({
   vaultAddress: "0xc27bfE32E0a934a12681C1b35acf0DBA0e7460Ba",
   expectedStrategy: "0x600A3bA818CbA3C6033b36eD42660C171cd337d1",
   Strategy,
+  poolNeedsUseEth: false,
   revertingStrategy: UseEthPathStrategy,
   revertingLabel: "the CVX_ETH add_liquidity(uint256[2],uint256,bool use_eth)",
 });

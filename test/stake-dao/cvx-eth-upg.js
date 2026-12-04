@@ -12,6 +12,7 @@ stakeDaoUpgradeSuite({
   vaultAddress: "0x549fAd7794d331eA0E1675CD7e60cE6931914457",
   expectedStrategy: "0x6c515140deca00a20da44f125d7d69e880e25be6",
   Strategy,
+  poolNeedsUseEth: true,
   revertingStrategy: DefaultEthPathStrategy,
   revertingLabel: "the base default add_liquidity(uint256[2],uint256) with ETH",
 });
