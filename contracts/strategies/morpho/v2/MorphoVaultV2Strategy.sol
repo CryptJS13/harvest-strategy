@@ -3,6 +3,7 @@ pragma solidity 0.8.26;
 
 import "@openzeppelin/contracts/utils/math/Math.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import "../../../base/interface/IUniversalLiquidator.sol";
 import "../../../base/upgradability/BaseUpgradeableStrategy.sol";
 import "../../../base/interface/morpho/IMorphoVault.sol";
@@ -10,6 +11,12 @@ import "../../../base/interface/morpho/IMorphoVault.sol";
 contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
 
   using SafeERC20 for IERC20;
+
+  /// @notice Emitted when underlying was not supplied: the Morpho vault would not take it and it was
+  /// left idle, or a hard work found the vault refusing to pay out and handed it back to the vault.
+  event SupplyDeferred(uint256 amount);
+  /// @notice Emitted when the Morpho vault refused the redemption for a fee, which was left pending.
+  event FeeRedeemDeferred(uint256 amount);
 
   address public constant harvestMSIG = address(0xF49440C1F012d041802b25A73e5B0B9166a75c02);
 
@@ -82,31 +89,114 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
   }
 
   function _accrueFee() internal {
+    // read once: on a Morpho Vault V2 `currentSupplied()` walks every adapter
+    uint256 supplied = currentSupplied();
+    uint256 stored = storedSupplied();
     uint256 fee;
-    if (currentSupplied() > storedSupplied()) {
-      uint256 balanceIncrease = currentSupplied() - storedSupplied();
-      fee = balanceIncrease * totalFeeNumerator() / feeDenominator();
+    if (supplied > stored) {
+      fee = (supplied - stored) * totalFeeNumerator() / feeDenominator();
     }
     setUint256(_PENDING_FEE_SLOT, pendingFee() + fee);
   }
 
+  /**
+  * A pending fee at or below this is left to accumulate instead of being redeemed and sent to
+  * the reward forwarder, a Morpho withdrawal plus a notify that swaps the fee, which is not
+  * worth its gas on a dust-sized fee. Scaled to the underlying: a hundred-thousandth of one
+  * whole token above 8 decimals (1e13 wei on an 18-decimal asset), 1e3 base units at 7-8
+  * decimals (1e3 sat on WBTC) and 1e4 at 6 decimals or fewer (0.01 USDC). It also caps what
+  * `withdrawAllToVault` can leave behind in the strategy, so it must stay small in value.
+  */
   function feeFloor() public view virtual returns (uint256) {
-    return 1e3;
+    uint256 decimals = IERC20Metadata(underlying()).decimals();
+    if (decimals > 8) {
+      return 10 ** (decimals - 5);
+    }
+    return decimals > 6 ? 1e3 : 1e4;
   }
 
-  function _handleFee() internal {
+  /**
+  * Pays the pending fee to the reward forwarder once it is above `feeFloor()`. Returns true when
+  * the Morpho vault refused the redemption: nothing is paid and the caller must not supply
+  * anything in this call, because a vault that will not pay out the fee will not pay out
+  * whatever goes into it either (see `doHardWork`).
+  *
+  * While the strategy holds Morpho shares the fee is taken out of that position and never out of
+  * idle underlying. Idle underlying at hard-work time is mostly fresh deposits the vault has just
+  * invested; paying the fee from them on a Morpho vault that refuses withdrawals would let the
+  * hard work carry on and supply the rest into that vault, out of the depositors' reach. Only
+  * when there is no position at all - after `emergencyExit` - is the fee paid from idle, which is
+  * then all that backs it.
+  *
+  * The fee redemption is not a liquidity check. It only runs when the pending fee is above
+  * `feeFloor()` - below that a hard work supplies without asking the Morpho vault for anything,
+  * even one that refuses withdrawals - and even then it only proves the vault can pay out a
+  * fee-sized amount. Use `pauseInvesting()` on a vault known to be illiquid.
+  */
+  function _handleFee() internal returns (bool refused) {
     _accrueFee();
     uint256 fee = pendingFee();
-    if (fee > feeFloor()) {
-      _redeem(fee);
-      address _underlying = underlying();
-      fee = Math.min(fee, IERC20(_underlying).balanceOf(address(this)));
-      uint256 balanceIncrease = fee * feeDenominator() / totalFeeNumerator();
-      _notifyProfitInRewardToken(_underlying, balanceIncrease);
-      setUint256(_PENDING_FEE_SLOT, pendingFee() - fee);
+    uint256 floor = feeFloor();
+    if (fee <= floor) {
+      return false;
+    }
+    address _underlying = underlying();
+    uint256 shares = IMorphoVault(morphoVault()).balanceOf(address(this));
+    uint256 available;
+    if (shares > 0) {
+      uint256 balanceBefore = IERC20(_underlying).balanceOf(address(this));
+      if (!_redeemForFee(fee, shares)) {
+        return true;
+      }
+      available = IERC20(_underlying).balanceOf(address(this)) - balanceBefore;
+    } else {
+      available = IERC20(_underlying).balanceOf(address(this));
+    }
+    // `available` falls short of the fee only when the whole position was worth less than it
+    fee = Math.min(fee, available);
+    if (fee <= floor) {
+      return false;
+    }
+    uint256 balanceIncrease = fee * feeDenominator() / totalFeeNumerator();
+    _notifyProfitInRewardToken(_underlying, balanceIncrease);
+    setUint256(_PENDING_FEE_SLOT, pendingFee() - fee);
+    return false;
+  }
+
+  /**
+  * Redeems `amount` from the Morpho vault towards a fee, or every share when the position is
+  * worth no more than that. Returns false, and emits `FeeRedeemDeferred`, when the vault
+  * refuses - an illiquid vault, a gate. The position's worth is taken from `storedSupplied()`
+  * rather than re-read: on a Morpho Vault V2 `convertToAssets` walks every adapter, ~40k gas on
+  * every hard work. A stale figure can only make the `withdraw` below ask for more than the
+  * shares cover after a loss, and that refusal is handled like any other.
+  */
+  function _redeemForFee(uint256 amount, uint256 shares) internal returns (bool) {
+    address _morphoVault = morphoVault();
+    if (amount >= storedSupplied()) {
+      try IMorphoVault(_morphoVault).redeem(shares, address(this), address(this)) returns (uint256) {
+        return true;
+      } catch {
+        emit FeeRedeemDeferred(amount);
+        return false;
+      }
+    }
+    try IMorphoVault(_morphoVault).withdraw(amount, address(this), address(this)) {
+      return true;
+    } catch {
+      // After a loss `storedSupplied()` can be stale-high, so the position may really be worth
+      // less than the fee: then `withdraw` is refused for want of shares, not of liquidity.
+      // Re-read the position (only on this path) and redeem all of it before calling it a refusal.
+      if (amount >= IMorphoVault(_morphoVault).convertToAssets(shares)) {
+        try IMorphoVault(_morphoVault).redeem(shares, address(this), address(this)) returns (uint256) {
+          return true;
+        } catch {}
+      }
+      emit FeeRedeemDeferred(amount);
+      return false;
     }
   }
-  
+
   function depositArbCheck() public pure returns (bool) {
     // there's no arb here.
     return true;
@@ -117,17 +207,20 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
   }
 
   /**
-  * Exits Moonwell and transfers everything to the vault.
+  * Exits the Morpho vault and transfers everything to the vault except the fee still pending,
+  * which stays in the strategy as idle underlying.
   */
   function withdrawAllToVault() public restricted {
     address _underlying = underlying();
     _handleFee();
     _liquidateRewards();
-    _redeemMaximum();
-    // Keep back whatever fee `_handleFee` could not pay out - it is below the dust floor,
-    // or the yield source refused the redemption. Handing it to the vault along with
-    // everything else would leave `pendingFee` with nothing behind it, and
-    // `investedUnderlyingBalance()` would then report less than zero.
+    _redeemAll();
+    // Every Morpho share has been redeemed, so the idle balance is the whole position. Whatever
+    // fee `_handleFee` did not pay - at or below `feeFloor()`, or deferred because the Morpho
+    // vault refused the redemption (and a vault that refuses that will normally refuse
+    // `_redeemAll` too) - is kept back here, idle, and nowhere else: nothing stays supplied, so
+    // the strategy is left holding exactly that fee and `investedUnderlyingBalance()` reads
+    // zero. Handing it to the vault as well would leave `pendingFee` with nothing behind it.
     uint256 balance = IERC20(_underlying).balanceOf(address(this));
     uint256 fee = pendingFee();
     if (balance > fee) {
@@ -136,10 +229,30 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
     _updateStoredSupplied();
   }
 
+  /**
+  * Pulls the whole position out of the Morpho vault and pauses investing, so the next hard work
+  * does not put it straight back. The fee is accrued but not paid here, so the exit itself never
+  * depends on the reward forwarder's swap; it stays backed by the idle underlying, and the next
+  * `withdrawAllToVault` or `doHardWork` pays it from there through the forwarder - and reverts
+  * if the forwarder's swap does.
+  */
   function emergencyExit() external onlyGovernance {
     _accrueFee();
-    _redeemMaximum();
+    _redeemAll();
     _updateStoredSupplied();
+    _setPausedInvesting(true);
+  }
+
+  /**
+  * Stops hard works from supplying, without touching the position. For a Morpho vault that
+  * cannot pay out, where `emergencyExit` would itself revert and so could never set the pause.
+  */
+  function pauseInvesting() external onlyGovernance {
+    _setPausedInvesting(true);
+  }
+
+  function continueInvesting() external onlyGovernance {
+    _setPausedInvesting(false);
   }
 
   function withdrawToVault(uint256 amountUnderlying) public restricted {
@@ -319,13 +432,44 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
   }
 
   /**
-  * Withdraws all assets, liquidates XVS, and invests again in the required ratio.
+  * Pays the fee, sells rewards into the underlying, and supplies whatever is idle - unless
+  * investing is paused, or the Morpho vault has just refused to pay out the fee.
+  *
+  * On a refusal the hard work leaves the accounting exactly where the last completed one left
+  * it: the fee accrued in this call is rolled back and `storedSupplied()` is not moved, so the
+  * share price does not start counting earnings the Morpho vault cannot pay out. Nothing is
+  * supplied, and the idle underlying - fresh deposits the vault has just invested, plus any
+  * reward proceeds - is handed straight back to the vault. That puts it in the vault's buffer,
+  * exactly where it sits on the live builds after their hard work reverts: withdrawals are then
+  * served from the buffer without calling into the strategy, so nothing books the interest stuck
+  * in the Morpho vault until a hard work completes, and every depositor's claim stays covered.
+  * The hand-back keeps back whatever part of `pendingFee()` the stored position does not cover.
+  * Normally that is nothing - a refusal needs Morpho shares, and the fee is backed by them - but
+  * after `emergencyExit` the fee is backed by idle alone, and shares can still turn up (anyone
+  * can transfer them to the strategy); handing that idle back would leave the fee unbacked and
+  * the vault's total too high by it until the next completed hard work.
+  *
+  * When the fee is at or below the floor nothing is redeemed and nothing is refused, so a deposit
+  * the Morpho vault will not take stays idle in the strategy (see `_supply`), not in the buffer.
   */
   function doHardWork() public restricted {
-    _handleFee();
+    uint256 pendingBefore = pendingFee();
+    bool feeRefused = _handleFee();
     _claimGeneralIncentives();
     _liquidateRewards();
-    _supply(IERC20(underlying()).balanceOf(address(this)));
+    uint256 balance = IERC20(underlying()).balanceOf(address(this));
+    if (feeRefused) {
+      setUint256(_PENDING_FEE_SLOT, pendingBefore);
+      uint256 stored = storedSupplied();
+      uint256 keep = pendingBefore > stored ? pendingBefore - stored : 0;
+      if (balance > keep) {
+        uint256 handedBack = balance - keep;
+        IERC20(underlying()).safeTransfer(vault(), handedBack);
+        emit SupplyDeferred(handedBack);
+      }
+      return;
+    }
+    _supply(balance);
     _updateStoredSupplied();
   }
 
@@ -350,17 +494,29 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
   }
 
   /**
-  * Supplies to Moonwel
+  * Supplies to the Morpho vault, as much of `amount` as it will take. Whatever it will not take
+  * stays idle in the strategy - still counted by `investedUnderlyingBalance()`, still
+  * withdrawable, and offered again by the next hard work. Nothing is supplied while investing
+  * is paused (see `emergencyExit`), from a hard work or from `withdrawToVault` alike.
   */
   function _supply(uint256 amount) internal {
-    if (amount == 0){
+    if (amount == 0 || pausedInvesting()) {
       return;
     }
     address _underlying = underlying();
     address _morphoVault = morphoVault();
     IERC20(_underlying).safeApprove(_morphoVault, 0);
     IERC20(_underlying).safeApprove(_morphoVault, amount);
-    IMorphoVault(_morphoVault).deposit(amount, address(this));
+    // No `maxDeposit` clamp here: Morpho Vault V2 hard-codes `maxDeposit` to 0 ("gross
+    // underestimation because being revert-free cannot be guaranteed when calling the gate"),
+    // so the quote carries no information. The deposit is simply allowed to fail - a gate that
+    // refuses the strategy, an adapter or cap that rejects the allocation - and the underlying
+    // then stays idle instead of taking `doHardWork()` down with it.
+    try IMorphoVault(_morphoVault).deposit(amount, address(this)) {
+    } catch {
+      IERC20(_underlying).safeApprove(_morphoVault, 0);
+      emit SupplyDeferred(amount);
+    }
   }
 
   function _redeem(uint256 amountUnderlying) internal {
@@ -370,13 +526,17 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
     IMorphoVault(morphoVault()).withdraw(amountUnderlying, address(this), address(this));
   }
 
-  function _redeemMaximum() internal {
-    // The fee is deliberately left supplied: it doubles as the rounding margin that keeps
-    // `withdraw` from asking the Morpho vault for more than the shares can cover.
-    uint256 supplied = currentSupplied();
-    uint256 fee = pendingFee();
-    if (supplied > fee) {
-      _redeem(supplied - fee);
+  /**
+  * Redeems every Morpho share the strategy holds. Redeeming by shares rather than withdrawing
+  * by assets means nothing is left behind by share rounding: a `withdraw` of
+  * `currentSupplied() - pendingFee()` burns shares rounded up and can leave the remainder worth
+  * `pendingFee() - 1`, less than the fee it is supposed to back.
+  */
+  function _redeemAll() internal {
+    address _morphoVault = morphoVault();
+    uint256 shares = IMorphoVault(_morphoVault).balanceOf(address(this));
+    if (shares > 0) {
+      IMorphoVault(_morphoVault).redeem(shares, address(this), address(this));
     }
   }
 
