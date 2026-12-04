@@ -10,5 +10,6 @@ roundTripSuite({
   underlyingAddress: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
   StrategyArtifact: artifacts.require("MorphoVaultStrategyMainnet_PE_USDC_V2"),
   depositAmount: 100000e6,
-  expectedFloor: 1e3,
+  expectedFloor: 1e4,
+  exitRightAfterHardWork: true,
 });

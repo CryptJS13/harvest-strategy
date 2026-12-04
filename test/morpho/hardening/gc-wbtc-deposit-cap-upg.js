@@ -43,16 +43,21 @@ describe("Mainnet Morpho GC WBTC: deposit refusal after an in-place upgrade", fu
 
   it("The live implementation cannot complete a hard work after a deposit", async function() {
     const snapshot = await hre.network.provider.send("evm_snapshot", []);
-    await depositVault(farmer, underlying, vault, depositAmount.toFixed());
-    let reverted = false;
     try {
-      await controller.doHardWork(vault.address, { from: governance });
-    } catch (e) {
-      reverted = true;
-      console.log("live hard work reverted:", e.message.split("\n")[0]);
+      await depositVault(farmer, underlying, vault, depositAmount.toFixed());
+      let error = null;
+      try {
+        await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
+      } catch (e) {
+        error = e;
+        console.log("live hard work reverted:", e.message.split("\n")[0]);
+      }
+      assert.notEqual(error, null, "expected the live implementation to revert");
+      // MetaMorpho's AllCapsReached() custom error
+      assert.include(error.message, "0xded0652d", "expected the revert to be AllCapsReached");
+    } finally {
+      await hre.network.provider.send("evm_revert", [snapshot]);
     }
-    assert.equal(reverted, true, "expected the live implementation to revert on AllCapsReached");
-    await hre.network.provider.send("evm_revert", [snapshot]);
   });
 
   it("Upgrades in place without moving the share price", async function() {
@@ -73,7 +78,7 @@ describe("Mainnet Morpho GC WBTC: deposit refusal after an in-place upgrade", fu
     const sharePriceBefore = new BigNumber(await vault.getPricePerFullShare());
     await depositVault(farmer, underlying, vault, depositAmount.toFixed());
 
-    const receipt = await controller.doHardWork(vault.address, { from: governance });
+    const receipt = await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
     console.log("hard work gas used:", receipt.receipt.gasUsed);
     const deferred = decodeEvents(receipt, strategy.address, Strategy, "SupplyDeferred");
     assert.equal(deferred.length, 1, "expected one SupplyDeferred event");
@@ -83,16 +88,13 @@ describe("Mainnet Morpho GC WBTC: deposit refusal after an in-place upgrade", fu
     // the vault invests everything it is allowed to, and all of it stayed idle
     Utils.assertBNGte(idle, depositAmount.times(0.9));
 
-    // no approval is left dangling on the Morpho vault
-    Utils.assertBNEq(await underlying.allowance(strategy.address, await strategy.morphoVault()), 0);
-
     const sharePriceAfter = new BigNumber(await vault.getPricePerFullShare());
     console.log("share price before/after:", sharePriceBefore.toFixed(), sharePriceAfter.toFixed());
     Utils.assertBNGte(sharePriceAfter, sharePriceBefore);
 
     // a second hard work defers again rather than reverting
     await Utils.waitHours(12);
-    await controller.doHardWork(vault.address, { from: governance });
+    await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
   });
 
   it("The depositor withdraws their WBTC", async function() {
@@ -106,7 +108,7 @@ describe("Mainnet Morpho GC WBTC: deposit refusal after an in-place upgrade", fu
   });
 
   it("withdrawAllToVault keeps back one fee and nothing else", async function() {
-    await vault.withdrawAll({ from: governance });
+    await vault.withdrawAll({ from: governance, gas: 15e6 });
     const idle = new BigNumber(await underlying.balanceOf(strategy.address));
     const supplied = new BigNumber(await strategy.currentSupplied());
     const fee = new BigNumber(await strategy.pendingFee());

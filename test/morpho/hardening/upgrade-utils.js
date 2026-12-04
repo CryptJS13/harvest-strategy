@@ -93,8 +93,29 @@ function decodeEvents(receipt, emitter, artifact, eventName) {
     .map((log) => web3.eth.abi.decodeLog(abi.inputs, log.data, log.topics.slice(1)));
 }
 
+// A brand-new proxy of `StrategyArtifact` initialised for `vault`, for strategy migrations.
+async function deployFreshStrategy(StrategyArtifact, vault, governance) {
+  const implementation = await StrategyArtifact.new();
+  const proxy = await StrategyProxy.new(implementation.address);
+  const strategy = await StrategyArtifact.at(proxy.address);
+  await strategy.initializeStrategy(addresses.Storage, vault.address, { from: governance });
+  return strategy;
+}
+
+// Mines the next transaction at exactly `timestamp`, so offsets do not drift with test timing.
+async function pinNextTimestamp(timestamp) {
+  await hre.network.provider.send("evm_setNextBlockTimestamp", [Number(timestamp)]);
+}
+
+async function blockTimestamp(receipt) {
+  return Number((await web3.eth.getBlock(receipt.receipt.blockNumber)).timestamp);
+}
+
 module.exports = {
   AUDIT_BLOCK,
+  deployFreshStrategy,
+  pinNextTimestamp,
+  blockTimestamp,
   forkAt,
   fundEth,
   setTokenBalance,
@@ -106,7 +127,10 @@ module.exports = {
 // In-place upgrade of a live vault's strategy, then a deposit / hard work / withdraw round trip
 // and a full exit. Shared by the vaults whose only check is that the upgrade is a no-op for
 // existing holders and that the ordinary path still works.
-function roundTripSuite({ title, vaultAddress, underlyingAddress, StrategyArtifact, depositAmount, expectedFloor }) {
+// `exitRightAfterHardWork`: run the exit in the block after a hard work, so a fee below the
+// floor is still pending and the keep-back is exercised; otherwise the exit comes 600 s later
+// and, on a large position, the fee has crossed the floor and is simply paid.
+function roundTripSuite({ title, vaultAddress, underlyingAddress, StrategyArtifact, depositAmount, expectedFloor, exitRightAfterHardWork }) {
   const IERC20 = artifacts.require("@openzeppelin/contracts/token/ERC20/IERC20.sol:IERC20");
   const IVault = artifacts.require("IVault");
   const { depositVault } = require("../../utilities/hh-utils.js");
@@ -143,14 +167,14 @@ function roundTripSuite({ title, vaultAddress, underlyingAddress, StrategyArtifa
       const shares = new BigNumber(await vault.balanceOf(farmer));
       const sharePrice0 = new BigNumber(await vault.getPricePerFullShare());
 
-      let receipt = await controller.doHardWork(vault.address, { from: governance });
+      let receipt = await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
       console.log("hard work gas used:", receipt.receipt.gasUsed);
       // the deposit was taken by the Morpho vault, nothing deferred
       assert.equal(decodeEvents(receipt, strategy.address, StrategyArtifact, "SupplyDeferred").length, 0);
       Utils.assertBNGte(new BigNumber(await strategy.storedSupplied()), deposit.times(0.9));
 
       await Utils.waitHours(24);
-      receipt = await controller.doHardWork(vault.address, { from: governance });
+      receipt = await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
       console.log("hard work gas used after 24h:", receipt.receipt.gasUsed);
       const sharePrice1 = new BigNumber(await vault.getPricePerFullShare());
       console.log("share price:", sharePrice0.toFixed(), "->", sharePrice1.toFixed());
@@ -164,21 +188,33 @@ function roundTripSuite({ title, vaultAddress, underlyingAddress, StrategyArtifa
       Utils.assertBNGt(new BigNumber(await vault.getPricePerFullShare()), 0);
     });
 
-    it("withdrawAllToVault keeps back one fee and nothing else", async function() {
-      await Utils.waitTime(600);
-      await vault.withdrawAll({ from: governance });
+    it(exitRightAfterHardWork
+      ? "withdrawAll right after a hard work keeps back the sub-floor fee and nothing else"
+      : "withdrawAll 600 s after a hard work hands the vault everything", async function() {
+      await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
+      if (!exitRightAfterHardWork) {
+        await Utils.waitTime(600);
+      }
+      const totalBefore = new BigNumber(await vault.underlyingBalanceWithInvestment());
+      await vault.withdrawAll({ from: governance, gas: 15e6 });
       const idle = new BigNumber(await underlying.balanceOf(strategy.address));
       const supplied = new BigNumber(await strategy.currentSupplied());
       const fee = new BigNumber(await strategy.pendingFee());
       console.log("after withdrawAll: idle", idle.toFixed(), "supplied", supplied.toFixed(), "pendingFee", fee.toFixed());
+      if (exitRightAfterHardWork) {
+        // the branch under test: a fee is pending and is kept back exactly once
+        Utils.assertBNGt(fee, 0);
+      }
       Utils.assertBNEq(supplied, 0);
       Utils.assertBNEq(idle, fee);
       Utils.assertBNGte(new BigNumber(await strategy.feeFloor()), fee);
       Utils.assertBNEq(await strategy.investedUnderlyingBalance(), 0);
       Utils.assertBNGt(new BigNumber(await vault.getPricePerFullShare()), 0);
+      // conservation: everything the vault was worth reached it, less at most the kept fee
+      Utils.assertBNGte(new BigNumber(await vault.underlyingBalanceInVault()), totalBefore);
 
       // and the strategy invests again on the next hard work
-      await controller.doHardWork(vault.address, { from: governance });
+      await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
       Utils.assertBNGt(new BigNumber(await strategy.currentSupplied()), 0);
     });
   });

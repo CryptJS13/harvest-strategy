@@ -11,7 +11,7 @@ const BigNumber = require("bignumber.js");
 const IERC20 = artifacts.require("IERC20");
 
 //const Strategy = artifacts.require("");
-const Strategy = artifacts.require("MorphoVaultStrategyMainnet_GC_ETH_V2");
+const Strategy = artifacts.require("MorphoVaultStrategyMainnet_GB_ETH_V2");
 
 // Developed and tested at blockNumber 24369700
 
