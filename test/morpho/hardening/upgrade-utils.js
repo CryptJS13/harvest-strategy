@@ -120,8 +120,69 @@ async function blockTimestamp(receipt) {
   return Number((await web3.eth.getBlock(receipt.receipt.blockNumber)).timestamp);
 }
 
+
+// ---- Making a Morpho vault refuse withdrawals on the fork ----
+
+const MORPHO_BLUE = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb";
+const MARKET_MAPPING_SLOT = 3; // Morpho Blue storage: owner, feeRecipient, position, market
+
+async function ethCall(to, signature, types, values, outType) {
+  const data = web3.eth.abi.encodeFunctionSignature(signature) +
+    (types.length ? web3.eth.abi.encodeParameters(types, values).slice(2) : "");
+  return web3.eth.abi.decodeParameter(outType, await web3.eth.call({ to, data }));
+}
+
+// Leaves every withdraw-queue market of a MetaMorpho vault with no liquidity by writing
+// `totalBorrowAssets = totalSupplyAssets` into Morpho Blue's storage (borrow shares kept). Each
+// slot's old word is pushed onto `saved` before it is overwritten, so a caller can drain inside a
+// `try` and hand the same array to `restoreSlots` in `finally`. Nothing writes to these markets
+// while they are drained - every Morpho call in that window reverts - so the restore is exact.
+async function drainWithdrawQueue(metaMorpho, saved) {
+  const length = Number(await ethCall(metaMorpho, "withdrawQueueLength()", [], [], "uint256"));
+  const mask = (1n << 128n) - 1n;
+  for (let i = 0; i < length; i++) {
+    const id = await ethCall(metaMorpho, "withdrawQueue(uint256)", ["uint256"], [i], "bytes32");
+    const base = BigInt(web3.utils.soliditySha3({ type: "bytes32", v: id }, { type: "uint256", v: MARKET_MAPPING_SLOT }));
+    const supplySlot = "0x" + base.toString(16).padStart(64, "0");
+    const borrowSlot = "0x" + (base + 1n).toString(16).padStart(64, "0");
+    const supplyWord = BigInt(await hre.network.provider.send("eth_getStorageAt", [MORPHO_BLUE, supplySlot, "latest"]));
+    const borrowWord = await hre.network.provider.send("eth_getStorageAt", [MORPHO_BLUE, borrowSlot, "latest"]);
+    saved.push([MORPHO_BLUE, borrowSlot, borrowWord]);
+    const drained = (BigInt(borrowWord) & ~mask) | (supplyWord & mask);
+    await hre.network.provider.send("hardhat_setStorageAt", [MORPHO_BLUE, borrowSlot, "0x" + drained.toString(16).padStart(64, "0")]);
+  }
+}
+
+async function restoreSlots(saved) {
+  while (saved.length > 0) {
+    const [account, slot, word] = saved.pop();
+    await hre.network.provider.send("hardhat_setStorageAt", [account, slot, word]);
+  }
+}
+
+// Morpho Vault V2: its allocator can repoint the liquidity adapter with no timelock. Pointing it
+// at nothing, with no idle assets in the vault, makes every withdrawal fail on the transfer.
+async function setLiquidityAdapter(vaultV2, allocator, adapter, data) {
+  const call = web3.eth.abi.encodeFunctionCall({
+    name: "setLiquidityAdapterAndData", type: "function",
+    inputs: [{ name: "newLiquidityAdapter", type: "address" }, { name: "newLiquidityData", type: "bytes" }],
+  }, [adapter, data]);
+  await web3.eth.sendTransaction({ from: allocator, to: vaultV2, data: call, gas: 1e6 });
+}
+
+async function liquidityAdapterOf(vaultV2) {
+  return {
+    adapter: await ethCall(vaultV2, "liquidityAdapter()", [], [], "address"),
+    data: await ethCall(vaultV2, "liquidityData()", [], [], "bytes"),
+  };
+}
+
 module.exports = {
   AUDIT_BLOCK,
+  drainWithdrawQueue,
+  restoreSlots,
+  setLiquidityAdapter,
+  liquidityAdapterOf,
   restoreFork,
   deployFreshStrategy,
   pinNextTimestamp,

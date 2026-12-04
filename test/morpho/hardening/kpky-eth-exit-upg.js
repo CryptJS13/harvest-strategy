@@ -57,19 +57,25 @@ describe("Mainnet Morpho KPKY ETH: exits shortly after a hard work, after an in-
     const live = await Strategy.at(await vault.strategy());
     const start = await hre.network.provider.send("evm_snapshot", []);
     const bricked = [];
-    for (const offset of offsets) {
-      const snapshot = await hre.network.provider.send("evm_snapshot", []);
-      await exitAfterHardWork(offset);
-      try {
-        await vault.getPricePerFullShare();
-      } catch (e) {
-        bricked.push(offset);
-        console.log(`live, offset ${offset}s: getPricePerFullShare() reverts; supplied`,
-          new BigNumber(await live.currentSupplied()).toFixed(), "pendingFee", new BigNumber(await live.pendingFee()).toFixed());
+    try {
+      for (const offset of offsets) {
+        const snapshot = await hre.network.provider.send("evm_snapshot", []);
+        try {
+          await exitAfterHardWork(offset);
+          try {
+            await vault.getPricePerFullShare();
+          } catch (e) {
+            bricked.push(offset);
+            console.log(`live, offset ${offset}s: getPricePerFullShare() reverts; supplied`,
+              new BigNumber(await live.currentSupplied()).toFixed(), "pendingFee", new BigNumber(await live.pendingFee()).toFixed());
+          }
+        } finally {
+          await hre.network.provider.send("evm_revert", [snapshot]);
+        }
       }
-      await hre.network.provider.send("evm_revert", [snapshot]);
+    } finally {
+      await hre.network.provider.send("evm_revert", [start]);
     }
-    await hre.network.provider.send("evm_revert", [start]);
     console.log("live implementation bricked at offsets:", bricked);
     assert.isAbove(bricked.length, 0, "expected the live implementation to brick at one offset at least");
   });

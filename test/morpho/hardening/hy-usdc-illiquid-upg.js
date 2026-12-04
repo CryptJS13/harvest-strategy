@@ -73,13 +73,17 @@ describe("Mainnet Morpho HY USDC: a Morpho vault that refuses withdrawals, after
     ({ strategy } = await upgradeInPlace(vault, Strategy));
     const snapshot = await hre.network.provider.send("evm_snapshot", []);
     try {
-      let reverted = false;
+      let error = null;
       try {
         await strategy.emergencyExit({ from: governance, gas: 15e6 });
       } catch (e) {
-        reverted = true;
+        error = e;
       }
-      assert.isTrue(reverted, "emergencyExit should revert on a vault that refuses withdrawals");
+      assert.notEqual(error, null, "emergencyExit should revert on a vault that refuses withdrawals");
+      // the revert starts in the Morpho vault (0x093272c0), not in the strategy
+      const frame = (error.stack || "").split("\n").find((line) => line.trim().startsWith("at ")) || "";
+      console.log("emergencyExit reverts at:", frame.trim());
+      assert.include(frame.toLowerCase(), "0x093272c07700d3ca5301c3bf9b3a392624179e2f");
       assert.equal(await strategy.pausedInvesting(), false);
 
       const morphoShares = await IERC20.at(await strategy.morphoVault());
@@ -101,6 +105,7 @@ describe("Mainnet Morpho HY USDC: a Morpho vault that refuses withdrawals, after
     const pendingBefore = new BigNumber(await strategy.pendingFee());
     const storedBefore = new BigNumber(await strategy.storedSupplied());
     const sharePriceBefore = new BigNumber(await vault.getPricePerFullShare());
+    const bufferBefore = new BigNumber(await vault.underlyingBalanceInVault());
 
     const receipt = await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
     const feeDeferred = decodeEvents(receipt, strategy.address, Strategy, "FeeRedeemDeferred");
@@ -116,7 +121,11 @@ describe("Mainnet Morpho HY USDC: a Morpho vault that refuses withdrawals, after
     Utils.assertBNEq(await strategy.storedSupplied(), storedBefore);
     Utils.assertBNEq(await vault.getPricePerFullShare(), sharePriceBefore);
     assert.equal(supplyDeferred.length, 1);
-    Utils.assertBNEq(supplyDeferred[0].amount, idle);
+    // what the vault invested came straight back to its buffer
+    Utils.assertBNEq(idle, 0);
+    Utils.assertBNGt(new BigNumber(supplyDeferred[0].amount), 0);
+    Utils.assertBNGte(new BigNumber(await vault.underlyingBalanceInVault()), bufferBefore);
+    Utils.assertBNGte(new BigNumber(await strategy.storedSupplied()), fee);
     // nothing went into the Morpho vault: no new shares, and the vault holds no new USDC
     Utils.assertBNEq(await morphoShares.balanceOf(strategy.address), sharesBefore);
     Utils.assertBNEq(await underlying.balanceOf(await strategy.morphoVault()), morphoBalanceBefore);

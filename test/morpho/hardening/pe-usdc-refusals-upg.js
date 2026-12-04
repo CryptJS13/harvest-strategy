@@ -123,6 +123,7 @@ describe("Mainnet Morpho PE USDC: refused deposits and fee redemptions after an 
       const sharesBefore = new BigNumber(await morphoShares.balanceOf(strategy.address));
       const pendingBefore = new BigNumber(await strategy.pendingFee());
       const storedBefore = new BigNumber(await strategy.storedSupplied());
+      const bufferBefore = new BigNumber(await vault.underlyingBalanceInVault());
 
       const receipt = await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
       const feeDeferred = decodeEvents(receipt, strategy.address, Strategy, "FeeRedeemDeferred");
@@ -137,10 +138,14 @@ describe("Mainnet Morpho PE USDC: refused deposits and fee redemptions after an 
       // call is rolled back and storedSupplied is not moved
       Utils.assertBNEq(fee, pendingBefore);
       Utils.assertBNEq(await strategy.storedSupplied(), storedBefore);
-      // the fee was not taken out of the fresh deposit, and nothing went into the Morpho vault
+      // the fee was not taken out of the fresh deposit, nothing went into the Morpho vault, and
+      // what the vault invested came straight back to its buffer
       assert.equal(supplyDeferred.length, 1, "expected one SupplyDeferred event");
-      Utils.assertBNEq(supplyDeferred[0].amount, idle);
-      Utils.assertBNGte(idle, deposit.times(0.99));
+      Utils.assertBNGte(new BigNumber(supplyDeferred[0].amount), deposit.times(0.99));
+      Utils.assertBNEq(idle, 0);
+      Utils.assertBNGte(new BigNumber(await vault.underlyingBalanceInVault()), bufferBefore);
+      // the pending fee is still fully backed by the position
+      Utils.assertBNGte(new BigNumber(await strategy.storedSupplied()), fee);
       Utils.assertBNEq(await morphoShares.balanceOf(strategy.address), sharesBefore);
       Utils.assertBNEq(await underlying.balanceOf(morphoVault), 0);
       Utils.assertBNGt(new BigNumber(await vault.getPricePerFullShare()), 0);

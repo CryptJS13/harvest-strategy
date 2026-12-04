@@ -2,7 +2,7 @@
 const Utils = require("../../utilities/Utils.js");
 const { depositVault } = require("../../utilities/hh-utils.js");
 const {
-  AUDIT_BLOCK, restoreFork, forkAt, setTokenBalance, upgradeInPlace, decodeEvents,
+  AUDIT_BLOCK, restoreFork, forkAt, setTokenBalance, upgradeInPlace, decodeEvents, drainWithdrawQueue, restoreSlots,
 } = require("./upgrade-utils.js");
 
 const addresses = require("../../test-config.js");
@@ -27,8 +27,6 @@ const Strategy = artifacts.require("MorphoVaultStrategyV2Mainnet_GC_DAI");
 describe("Mainnet Morpho GC DAI: fee branches on a MetaMorpho-base leaf after an in-place upgrade", function() {
   const vaultAddress = "0xab7fa2b2985bccfc13c6d86b1d5a17486ab1e04c";
   const dai = "0x6B175474E89094C44Da98b954EedeAC495271d0F";
-  const morphoBlue = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb";
-  const MARKET_MAPPING_SLOT = 3; // Morpho Blue: owner, feeRecipient, position, market
   const deposit = new BigNumber("1000000000000000000000"); // 1000 DAI, the donation
   // the Harvest vault sits below its 3% buffer, so a deposit must be large enough for part of it
   // to be invested into the strategy at all
@@ -52,39 +50,6 @@ describe("Mainnet Morpho GC DAI: fee branches on a MetaMorpho-base leaf after an
 
   after(restoreFork);
 
-  async function call(to, signature, types, values, outType) {
-    const data = web3.eth.abi.encodeFunctionSignature(signature) +
-      (types.length ? web3.eth.abi.encodeParameters(types, values).slice(2) : "");
-    return web3.eth.abi.decodeParameter(outType, await web3.eth.call({ to, data }));
-  }
-
-  // Leaves every withdraw-queue market of the MetaMorpho vault with no liquidity; returns what
-  // to write back.
-  async function drainWithdrawQueue() {
-    const saved = [];
-    const length = Number(await call(morphoVault, "withdrawQueueLength()", [], [], "uint256"));
-    for (let i = 0; i < length; i++) {
-      const id = await call(morphoVault, "withdrawQueue(uint256)", ["uint256"], [i], "bytes32");
-      const base = BigInt(web3.utils.soliditySha3({ type: "bytes32", v: id }, { type: "uint256", v: MARKET_MAPPING_SLOT }));
-      const supplySlot = "0x" + base.toString(16).padStart(64, "0");
-      const borrowSlot = "0x" + (base + 1n).toString(16).padStart(64, "0");
-      const supplyWord = BigInt(await hre.network.provider.send("eth_getStorageAt", [morphoBlue, supplySlot, "latest"]));
-      const borrowWord = await hre.network.provider.send("eth_getStorageAt", [morphoBlue, borrowSlot, "latest"]);
-      const mask = (1n << 128n) - 1n;
-      const totalSupplyAssets = supplyWord & mask;
-      const drained = (BigInt(borrowWord) & ~mask) | totalSupplyAssets; // keep borrow shares
-      await hre.network.provider.send("hardhat_setStorageAt", [morphoBlue, borrowSlot, "0x" + drained.toString(16).padStart(64, "0")]);
-      saved.push([borrowSlot, borrowWord]);
-    }
-    return saved;
-  }
-
-  async function restore(saved) {
-    for (const [slot, word] of saved) {
-      await hre.network.provider.send("hardhat_setStorageAt", [morphoBlue, slot, word]);
-    }
-  }
-
   it("A refused fee redemption keeps the fee pending and supplies nothing; the depositor exits in full", async function() {
     await Utils.waitHours(24);
     await setTokenBalance(underlying, farmer, farmerDeposit);
@@ -96,8 +61,10 @@ describe("Mainnet Morpho GC DAI: fee branches on a MetaMorpho-base leaf after an
     const toInvest = new BigNumber(await vault.availableToInvestOut());
     console.log("vault buffer", new BigNumber(await vault.underlyingBalanceInVault()).toFixed(), "available to invest", toInvest.toFixed());
     Utils.assertBNGt(toInvest, 0);
-    const saved = await drainWithdrawQueue();
+    const saved = [];
     try {
+      await drainWithdrawQueue(morphoVault, saved);
+      const bufferBefore = new BigNumber(await vault.underlyingBalanceInVault());
       const receipt = await controller.doHardWork(vault.address, { from: governance, gas: 15e6 });
       const feeDeferred = decodeEvents(receipt, strategy.address, Strategy, "FeeRedeemDeferred");
       const supplyDeferred = decodeEvents(receipt, strategy.address, Strategy, "SupplyDeferred");
@@ -110,8 +77,13 @@ describe("Mainnet Morpho GC DAI: fee branches on a MetaMorpho-base leaf after an
       Utils.assertBNEq(fee, pendingBefore);
       Utils.assertBNEq(await strategy.storedSupplied(), storedBefore);
       assert.equal(supplyDeferred.length, 1);
-      Utils.assertBNEq(supplyDeferred[0].amount, idle);
-      Utils.assertBNGte(idle, toInvest);
+      // what the vault invested came straight back to its buffer; nothing stays in the strategy
+      Utils.assertBNEq(idle, 0);
+      Utils.assertBNGte(new BigNumber(supplyDeferred[0].amount), toInvest);
+      // (reward proceeds sold in the same hard work come back with it)
+      Utils.assertBNGte(new BigNumber(await vault.underlyingBalanceInVault()), bufferBefore);
+      // the pending fee is still fully backed by the position the strategy holds
+      Utils.assertBNGte(new BigNumber(await strategy.storedSupplied()), fee);
       Utils.assertBNEq(await morphoShares.balanceOf(strategy.address), sharesBefore);
 
       const before = new BigNumber(await underlying.balanceOf(farmer));
@@ -120,7 +92,7 @@ describe("Mainnet Morpho GC DAI: fee branches on a MetaMorpho-base leaf after an
       console.log("farmer deposited", farmerDeposit.toFixed(), "withdrew", withdrawn.toFixed());
       Utils.assertBNGte(withdrawn, farmerDeposit.minus(2));
     } finally {
-      await restore(saved);
+      await restoreSlots(saved);
     }
 
     // with liquidity back, the next hard work pays the fee
@@ -226,5 +198,42 @@ describe("Mainnet Morpho GC DAI: fee branches on a MetaMorpho-base leaf after an
     const received = new BigNumber(web3.eth.abi.decodeParameters(["uint256", "uint256"], withdrawals[0].data)[0]);
     console.log("idle before", idleBefore.toFixed(), "redeemed", received.toFixed(), "fee paid", paid.toFixed());
     assert.isTrue(paid.minus(received).abs().lte(2), `fee paid ${paid.toFixed()} vs redeemed ${received.toFixed()}`);
+  });
+
+  it("After a loss, a stale-high storedSupplied does not make a liquid vault look like a refusal", async function() {
+    // Stands in for a large loss: storedSupplied far above what the position is worth, and a
+    // pending fee in between. withdraw(fee) is then refused for want of shares, not liquidity;
+    // the strategy must fall back to redeeming the whole position instead of deferring forever.
+    await vault.withdrawAll({ from: governance, gas: 15e6 });
+    await setTokenBalance(underlying, donor, deposit);
+    await underlying.approve(morphoVault, deposit.toFixed(), { from: donor });
+    const metaMorpho = new web3.eth.Contract([{ name: "deposit", type: "function", stateMutability: "nonpayable",
+      inputs: [{ name: "assets", type: "uint256" }, { name: "receiver", type: "address" }], outputs: [{ name: "", type: "uint256" }] }], morphoVault);
+    await metaMorpho.methods.deposit(deposit.toFixed(), strategy.address).send({ from: donor, gas: 3e6 });
+    const morphoShares = await IERC20.at(morphoVault);
+    const donated = new BigNumber(await morphoShares.balanceOf(strategy.address));
+    const STORED_SUPPLIED_SLOT = "0x280539da846b4989609abdccfea039bd1453e4f710c670b29b9eeaca0730c1a2";
+    const PENDING_FEE_SLOT = "0x0af7af9f5ccfa82c3497f40c7c382677637aee27293a6243a22216b51481bd97";
+    const word = (v) => web3.utils.padLeft(web3.utils.numberToHex(new BigNumber(v).toFixed()), 64);
+    await hre.network.provider.send("hardhat_setStorageAt", [strategy.address, STORED_SUPPLIED_SLOT, word(deposit.times(1e6))]);
+    await hre.network.provider.send("hardhat_setStorageAt", [strategy.address, PENDING_FEE_SLOT, word(deposit.times(2))]);
+    const value = new BigNumber(await strategy.currentSupplied());
+
+    const receipt = await strategy.doHardWork({ from: governance, gas: 15e6 });
+    const deferred = decodeEvents(receipt, strategy.address, Strategy, "FeeRedeemDeferred");
+    const pending = new BigNumber(await strategy.pendingFee());
+    console.log("stale storedSupplied", deposit.times(1e6).toFixed(), "position", value.toFixed(), "owed", deposit.times(2).toFixed(),
+      "-> FeeRedeemDeferred", deferred.length, "still pending", pending.toFixed());
+    assert.equal(deferred.length, 0, "a liquid vault must not be reported as refusing");
+    const withdrawTopic = web3.utils.keccak256("Withdraw(address,address,address,uint256,uint256)");
+    const ownerTopic = web3.eth.abi.encodeParameter("address", strategy.address);
+    const withdrawals = receipt.receipt.rawLogs.filter((l) => l.address.toLowerCase() === morphoVault.toLowerCase()
+      && l.topics[0] === withdrawTopic && l.topics[3] === ownerTopic);
+    assert.equal(withdrawals.length, 1);
+    Utils.assertBNEq(web3.eth.abi.decodeParameters(["uint256", "uint256"], withdrawals[0].data)[1], donated);
+    const expectedLeft = deposit.times(2).minus(value);
+    assert.isTrue(pending.minus(expectedLeft).abs().lte(expectedLeft.times(1e-6)), `pending ${pending.toFixed()} vs ${expectedLeft.toFixed()}`);
+    // and the completed hard work brings storedSupplied back to what the position is worth
+    Utils.assertBNGte(deposit, new BigNumber(await strategy.storedSupplied()));
   });
 });

@@ -12,7 +12,8 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
 
   using SafeERC20 for IERC20;
 
-  /// @notice Emitted when the Morpho vault would not take a deposit and the underlying was left idle.
+  /// @notice Emitted when underlying was not supplied: the Morpho vault would not take it and it was
+  /// left idle, or a hard work found the vault refusing to pay out and handed it back to the vault.
   event SupplyDeferred(uint256 amount);
   /// @notice Emitted when the Morpho vault refused the redemption for a fee, which was left pending.
   event FeeRedeemDeferred(uint256 amount);
@@ -126,6 +127,11 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
   * hard work carry on and supply the rest into that vault, out of the depositors' reach. Only
   * when there is no position at all - after `emergencyExit` - is the fee paid from idle, which is
   * then all that backs it.
+  *
+  * The fee redemption is not a liquidity check. It only runs when the pending fee is above
+  * `feeFloor()` - below that a hard work supplies without asking the Morpho vault for anything,
+  * even one that refuses withdrawals - and even then it only proves the vault can pay out a
+  * fee-sized amount. Use `pauseInvesting()` on a vault known to be illiquid.
   */
   function _handleFee() internal returns (bool refused) {
     _accrueFee();
@@ -178,6 +184,14 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
     try IMorphoVault(_morphoVault).withdraw(amount, address(this), address(this)) {
       return true;
     } catch {
+      // After a loss `storedSupplied()` can be stale-high, so the position may really be worth
+      // less than the fee: then `withdraw` is refused for want of shares, not of liquidity.
+      // Re-read the position (only on this path) and redeem all of it before calling it a refusal.
+      if (amount >= IMorphoVault(_morphoVault).convertToAssets(shares)) {
+        try IMorphoVault(_morphoVault).redeem(shares, address(this), address(this)) returns (uint256) {
+          return true;
+        } catch {}
+      }
       emit FeeRedeemDeferred(amount);
       return false;
     }
@@ -424,9 +438,13 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
   * On a refusal the hard work leaves the accounting exactly where the last completed one left
   * it: the fee accrued in this call is rolled back and `storedSupplied()` is not moved, so the
   * share price does not start counting earnings the Morpho vault cannot pay out. Nothing is
-  * supplied either. Together that keeps fresh deposits whole and withdrawable: they sit idle in
-  * the strategy, and a depositor's claim does not grow by a slice of interest that is stuck in
-  * the Morpho vault. This matches the live builds, whose hard work reverts outright here.
+  * supplied, and the idle underlying - fresh deposits the vault has just invested, plus any
+  * reward proceeds - is handed straight back to the vault. That puts it in the vault's buffer,
+  * exactly where it sits on the live builds after their hard work reverts: withdrawals are then
+  * served from the buffer without calling into the strategy, so nothing books the interest stuck
+  * in the Morpho vault until a hard work completes, and every depositor's claim stays covered.
+  * Handing it all back is safe for the fee: a refusal only happens while the strategy holds
+  * Morpho shares, and then `pendingFee()` is backed by that position, never by idle underlying.
   */
   function doHardWork() public restricted {
     uint256 pendingBefore = pendingFee();
@@ -437,6 +455,7 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
     if (feeRefused) {
       setUint256(_PENDING_FEE_SLOT, pendingBefore);
       if (balance > 0) {
+        IERC20(underlying()).safeTransfer(vault(), balance);
         emit SupplyDeferred(balance);
       }
       return;
