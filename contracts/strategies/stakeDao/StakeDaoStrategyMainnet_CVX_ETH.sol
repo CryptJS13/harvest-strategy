@@ -2,6 +2,7 @@
 pragma solidity 0.8.26;
 
 import "./StakeDaoStrategy.sol";
+import "../../base/interface/curve/ICurveDeposit_2token_new.sol";
 
 contract StakeDaoStrategyMainnet_CVX_ETH is StakeDaoStrategy {
 
@@ -27,5 +28,20 @@ contract StakeDaoStrategyMainnet_CVX_ETH is StakeDaoStrategy {
       false //metaPool -> if LP token address == pool address (at curve)
     );
     rewardTokens = [crv];
+  }
+
+  /// @dev The CVX/ETH Curve cryptoswap pool only takes native ETH via the
+  /// 3-argument add_liquidity with use_eth = true; the 2-argument payable call reverts.
+  function _addLiquidityEth2Token(
+    address _curveDeposit,
+    uint256[2] memory depositArray,
+    uint256 minimum,
+    uint256 ethAmount
+  ) internal override {
+    ICurveDeposit_2token_new(_curveDeposit).add_liquidity{value: ethAmount}(
+      depositArray,
+      minimum,
+      true
+    );
   }
 }
