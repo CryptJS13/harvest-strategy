@@ -12,3 +12,6 @@ package-lock.json
 
 .DS_Store
 /.vscode
+# dry-run output of scripts 11 and 12 (the files for mainnet stay visible)
+safe-transactions/*.dryrun.json
+safe-transactions/*-implementations.*.json

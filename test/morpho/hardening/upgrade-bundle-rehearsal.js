@@ -373,9 +373,14 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
       // lending market at high utilization refuses the first for a while and is no cause for
       // alarm; one that refuses the second is not paying out.
       v.liveExitReverts = await reverts(() => v.vault.connect(governanceSigner).withdrawAll({ gasLimit: 15000000 }));
-      const onePercent = (await v.strategy.currentSupplied()).div(100);
-      v.livePayoutReverts = v.liveExitReverts && !onePercent.isZero() &&
-        await reverts(() => v.strategy.connect(governanceSigner).withdrawToVault(onePercent, { gasLimit: 15000000 }));
+      v.livePayoutReverts = false;
+      if (v.liveExitReverts) {
+        // on top of what the strategy holds idle, so that the Morpho vault has to pay something
+        const onePercent = (await v.strategy.currentSupplied()).div(100);
+        const idle = (await v.underlying.balanceOf(v.proxy)).toString();
+        v.livePayoutReverts = !onePercent.isZero() &&
+          await reverts(() => v.strategy.connect(governanceSigner).withdrawToVault(onePercent.add(idle), { gasLimit: 15000000 }));
+      }
       const exit = !v.liveExitReverts ? "ok" : v.livePayoutReverts ? "REVERTS, as does withdrawing 1%" : "REVERTS (1% can be withdrawn)";
       console.log(
         `      ${v.item.id.padEnd(17)} ${v.proxy} -> ${row.newImpl} (${row.codeMatch}) invest ${row.vaultFractionToInvest},` +
@@ -412,6 +417,11 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
         assert.fail(
           `${v.item.id}: ${pending} is scheduled on chain, the bundle expects ${v.newImpl}. ` +
           "Batch 2/2 would upgrade to what is scheduled. If batch 1/2 is about to be executed to replace it, set BUNDLE_RESCHEDULE=1."
+        );
+      } else if (implsFile) {
+        console.log(
+          `      WARNING ${v.item.id}: ${pending} is scheduled on chain, not ${v.newImpl}. BUNDLE_RESCHEDULE is set, so this run ` +
+          "executes batch 1/2 over it - it says nothing about a batch 2/2 executed without batch 1/2 first."
         );
       } else {
         console.log(`      NOTE ${v.item.id}: ${pending} is scheduled on chain; this run schedules its own fork deployment over it`);

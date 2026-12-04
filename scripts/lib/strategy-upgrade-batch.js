@@ -245,6 +245,12 @@ async function mustSucceed(provider, from, tx, what) {
 // An address as it appears in compiled code: the optimizer drops leading zero bytes.
 const asLiteral = address => address.toLowerCase().replace(/^0x/, "").replace(/^(00)+/, "");
 
+// The function selectors a contract answers to, read off solc's dispatcher
+// (DUP1 PUSH4 <selector> EQ PUSH2 <destination> JUMPI).
+function dispatchedSelectors(code) {
+  return new Set([...code.toLowerCase().matchAll(/8063([0-9a-f]{8})1461[0-9a-f]{4}57/g)].map(m => m[1]));
+}
+
 // items: [{ vault, implName, newImpl, artifact, codeHash, stopInvesting, hardWork, skipLeafCheck }]
 // Verifies every item against chain state and returns { schedule, upgrade, report }.
 async function buildUpgradeBatches({ provider, items, name, expectedSafe, createdAt }) {
@@ -308,14 +314,20 @@ async function buildUpgradeBatches({ provider, items, name, expectedSafe, create
       if (!code.includes(s)) throw new Error(`${item.newImpl}: selector ${s} not found in code`);
     }
 
-    // And it must be this proxy's own leaf. A leaf hard-codes its underlying and, for a Morpho
-    // strategy, its Morpho vault; another leaf - or the same market on another base, which
-    // would read the proxy's storage differently - carries other addresses.
+    // And it must be this proxy's own leaf, on the base the proxy already runs - another base
+    // would read the proxy's storage differently. Two checks, neither of them proof (in a
+    // bundle the pinned codeHash is what settles it):
+    // - a leaf hard-codes its underlying and, for a Morpho strategy, its Morpho vault, so those
+    //   addresses must occur in the new code;
+    // - the new code must still answer every function the live implementation answers, which a
+    //   leaf of the same market on another base does not.
     if (!item.skipLeafCheck) {
       const literals = { underlying: await proxy.underlying() };
       try {
         literals.morphoVault = await proxy.morphoVault();
-      } catch (e) { /* not a Morpho strategy */ }
+      } catch (e) {
+        if (e.code !== "CALL_EXCEPTION") throw e; // only "no such function" means not a Morpho strategy
+      }
       for (const [what, address] of Object.entries(literals)) {
         if (!code.includes(asLiteral(address))) {
           throw new Error(
@@ -323,6 +335,18 @@ async function buildUpgradeBatches({ provider, items, name, expectedSafe, create
             `the proxy's ${what} ${address} does not occur in its code`
           );
         }
+      }
+      const liveFunctions = dispatchedSelectors(await provider.getCode(currentImpl));
+      const newFunctions = dispatchedSelectors(code);
+      if (liveFunctions.size === 0) {
+        throw new Error(`${currentImpl}: cannot read the live implementation's functions off its code (skipLeafCheck: true to go without)`);
+      }
+      const removed = [...liveFunctions].filter(s => !newFunctions.has(s));
+      if (removed.length > 0) {
+        throw new Error(
+          `${item.implName} at ${item.newImpl} lacks ${removed.length} function(s) the live implementation ${currentImpl} ` +
+          `of ${proxyAddress} has (selectors ${removed.join(", ")}): another base? (skipLeafCheck: true if they were removed on purpose)`
+        );
       }
     }
 

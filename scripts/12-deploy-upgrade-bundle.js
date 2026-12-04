@@ -43,7 +43,8 @@ async function main() {
   for (const item of bundle.items) {
     if (artifacts_[item.implName]) throw new Error(`${item.implName} appears twice in the bundle`);
     const artifact = await hre.artifacts.readArtifact(item.implName);
-    if (item.codeHash && codeHash(artifact.deployedBytecode) !== item.codeHash.toLowerCase()) {
+    if (!item.codeHash) throw new Error(`${item.implName}: the bundle does not pin its build (codeHash)`);
+    if (codeHash(artifact.deployedBytecode) !== item.codeHash.toLowerCase()) {
       throw new Error(
         `${item.implName}: the compiled artifact is not the build this bundle pins ` +
         `(code hash ${codeHash(artifact.deployedBytecode)}, expected ${item.codeHash}). ` +

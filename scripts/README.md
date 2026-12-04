@@ -87,7 +87,7 @@ Deployment complete. Add the JSON above to `harvest-api` (https://github.com/har
 
 ### In-place strategy upgrades through the governance Safe
 
-An upgradable strategy proxy moves to a new implementation in two Safe transactions: `scheduleUpgrade(newImpl)`, then, more than the controller's `nextImplementationDelay()` (12 hours) later, `upgrade()`. Scripts 11 and 12 prepare both as Safe Transaction Builder files and never sign anything for the Safe.
+An upgradable strategy proxy moves to a new implementation in two Safe transactions: `scheduleUpgrade(newImpl)`, then, more than the controller's `nextImplementationDelay()` (12 hours) later, `upgrade()`. Script 12 deploys the new implementations; script 11 writes both transactions as Safe Transaction Builder files. Neither signs anything for the Safe.
 
 A bundle file (`./scripts/bundles/*.js`) lists the vaults, the implementation each strategy proxy moves to, and which vaults need a follow-up in the same transaction as their upgrade: a first hard work (`hardWork`), or a stop to investing (`stopInvesting`). It also pins the build of every implementation (`codeHash`): both scripts refuse an artifact compiled from another state of the source.
 
@@ -107,8 +107,10 @@ It writes `<bundle name>-1-schedule.json` and `<bundle name>-2-upgrade.json` to 
 ```
 FORK_BLOCK=latest BUNDLE_IMPLS=./safe-transactions/2026-12-morpho-hardening-implementations.json npx hardhat test ./test/morpho/hardening/upgrade-bundle-rehearsal.js
 ```
-The rehearsal executes the batch files through the real Safe contract, shows that `upgrade()` alone changes nothing, and then deposits, hard-works and withdraws on every vault. Once batch 1 is on chain it rehearses batch 2 against what is really scheduled, and fails if that is not the bundle's implementation (`upgrade()` takes no argument). It also fails if a vault whose hard work reverts today is not flagged `hardWork`, or one whose Morpho vault pays out nothing is not flagged `stopInvesting`. The first run at a new block fetches a lot of chain state and can take half an hour; `FORK_BLOCK=<number>` repeats a run from the cache.
+The rehearsal executes the batch files through the real Safe contract, shows that `upgrade()` alone changes nothing, and then deposits, hard-works and withdraws on every vault. Once batch 1 is on chain it rehearses batch 2 against what is really scheduled, and fails if that is not the bundle's implementation (`upgrade()` takes no argument). It also fails if a vault whose hard work reverts today is not flagged `hardWork`, or one whose Morpho vault pays out nothing is not flagged `stopInvesting`. Any of those failures, and any failure in the batch tests themselves, means do not execute. The per-vault tests after the rollout can additionally fail because a Morpho vault's deposit behaviour changed since the bundle was written (the rehearsal-only `depositsDeferred` flag is then out of date); that changes neither batch, as long as that vault's depositor still gets out in full.
+
+The first run at a new block fetches a lot of chain state and can take half an hour. Hardhat caches only blocks more than 32 behind the head, so a run at `FORK_BLOCK=<a block a few minutes old>` can be repeated quickly and one at `latest` cannot.
 
 4. Load the files in the Safe's Transaction Builder. Execute batch 2 with the explicit gas limit the rehearsal prints, not the wallet's estimate, and leave `safeTxGas` at 0.
 
-A dry run of all of this against a local fork node: `--network localhost` for script 12, `UPGRADE_RPC_URL=http://127.0.0.1:8545` for script 11 (it then names its files `.dryrun.json`), and `FORK_URL=http://127.0.0.1:8545 FORK_BLOCK=latest` with `BUNDLE_IMPLS=<the .localhost.json file>` for the rehearsal.
+A dry run of all of this against a local fork node: `--network localhost` for script 12, `UPGRADE_RPC_URL=http://127.0.0.1:8545 UPGRADE_IMPLS_FILE=<the .localhost.json file script 12 wrote>` for script 11 (it then names its files `.dryrun.json`), and `FORK_URL=http://127.0.0.1:8545 FORK_BLOCK=latest` with `BUNDLE_IMPLS=<the .localhost.json file>` for the rehearsal.

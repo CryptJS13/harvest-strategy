@@ -32,7 +32,7 @@ const prompt = require("prompt");
 const hre = require("hardhat");
 const { ethers } = require("ethers");
 const addresses = require("../test/test-config.js");
-const { buildUpgradeBatches, redactUrls } = require("./lib/strategy-upgrade-batch.js");
+const { ABI, buildUpgradeBatches, redactUrls } = require("./lib/strategy-upgrade-batch.js");
 
 const split = v => v.split(",").map(s => s.trim()).filter(Boolean);
 
@@ -47,6 +47,7 @@ function bundleEntries(bundle, outDir) {
   console.log(`Bundle ${bundle.name}: ${bundle.items.length} vaults, implementations from ${implsFile}`);
   return bundle.items.map(item => {
     if (!impls[item.implName]) throw new Error(`${implsFile} has no address for ${item.implName}`);
+    if (!item.codeHash) throw new Error(`${item.implName}: the bundle does not pin its build (codeHash)`);
     return { ...item, newImpl: impls[item.implName] };
   });
 }
@@ -79,6 +80,18 @@ async function main() {
   if (!dryRun && chainId !== 1) throw new Error(`the configured mainnet RPC answers for chain ${chainId}`);
   const block = await provider.getBlock("latest");
   console.log(`Chain ${chainId}, block ${block.number}${dryRun ? " (UPGRADE_RPC_URL - dry run)" : ""}`);
+
+  // Nothing to write once every proxy runs its new implementation.
+  let running = 0;
+  for (const entry of entries) {
+    const strategy = await new ethers.Contract(entry.vault, ABI.vault, provider).strategy();
+    const current = await new ethers.Contract(strategy, ABI.strategy, provider).implementation();
+    if (current.toLowerCase() === entry.newImpl.toLowerCase()) running++;
+  }
+  if (running === entries.length) {
+    console.log(`Already rolled out: ${running === 1 ? "the proxy runs its" : `all ${running} proxies run their`} new implementation. Nothing written.`);
+    return;
+  }
 
   const items = [];
   for (const entry of entries) {
