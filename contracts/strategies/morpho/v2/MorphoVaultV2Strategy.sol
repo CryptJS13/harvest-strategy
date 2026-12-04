@@ -443,8 +443,14 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
   * exactly where it sits on the live builds after their hard work reverts: withdrawals are then
   * served from the buffer without calling into the strategy, so nothing books the interest stuck
   * in the Morpho vault until a hard work completes, and every depositor's claim stays covered.
-  * Handing it all back is safe for the fee: a refusal only happens while the strategy holds
-  * Morpho shares, and then `pendingFee()` is backed by that position, never by idle underlying.
+  * The hand-back keeps back whatever part of `pendingFee()` the stored position does not cover.
+  * Normally that is nothing - a refusal needs Morpho shares, and the fee is backed by them - but
+  * after `emergencyExit` the fee is backed by idle alone, and shares can still turn up (anyone
+  * can transfer them to the strategy); handing that idle back would leave the fee unbacked and
+  * the vault's total too high by it until the next completed hard work.
+  *
+  * When the fee is at or below the floor nothing is redeemed and nothing is refused, so a deposit
+  * the Morpho vault will not take stays idle in the strategy (see `_supply`), not in the buffer.
   */
   function doHardWork() public restricted {
     uint256 pendingBefore = pendingFee();
@@ -454,9 +460,12 @@ contract MorphoVaultV2Strategy is BaseUpgradeableStrategy {
     uint256 balance = IERC20(underlying()).balanceOf(address(this));
     if (feeRefused) {
       setUint256(_PENDING_FEE_SLOT, pendingBefore);
-      if (balance > 0) {
-        IERC20(underlying()).safeTransfer(vault(), balance);
-        emit SupplyDeferred(balance);
+      uint256 stored = storedSupplied();
+      uint256 keep = pendingBefore > stored ? pendingBefore - stored : 0;
+      if (balance > keep) {
+        uint256 handedBack = balance - keep;
+        IERC20(underlying()).safeTransfer(vault(), handedBack);
+        emit SupplyDeferred(handedBack);
       }
       return;
     }
