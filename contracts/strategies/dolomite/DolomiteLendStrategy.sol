@@ -9,8 +9,6 @@ import "../../base/upgradability/BaseUpgradeableStrategy.sol";
 import "../../base/interface/dolomite/IDolomiteMargin.sol";
 import "../../base/interface/dolomite/IDepositWithdraw.sol";
 
-import "hardhat/console.sol";
-
 contract DolomiteLendStrategy is BaseUpgradeableStrategy {
 
   using SafeMath for uint256;
@@ -258,7 +256,6 @@ contract DolomiteLendStrategy is BaseUpgradeableStrategy {
     IERC20(_underlying).safeApprove(_depositWithdraw, 0);
     IERC20(_underlying).safeApprove(_depositWithdraw, amount);
     uint256 accountNumber = IDepositWithdraw(_depositWithdraw).DEFAULT_ACCOUNT_NUMBER();
-    console.log("accountNumber:", accountNumber);
     IDepositWithdraw(_depositWithdraw).depositWei(0, accountNumber, marketId(), amount, 0);
   }
 

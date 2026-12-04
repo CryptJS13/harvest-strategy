@@ -17,8 +17,6 @@ import "../../base/interface/curve/ICurveDeposit_4token_meta.sol";
 import "../../base/interface/curve/ICurveDeposit_ng.sol";
 import "../../base/interface/weth/IWETH.sol";
 
-import "hardhat/console.sol";
-
 contract StakeDaoStrategy is BaseUpgradeableStrategy {
     using SafeMath for uint256;
     using SafeERC20 for IERC20;
@@ -278,9 +276,12 @@ contract StakeDaoStrategy is BaseUpgradeableStrategy {
             depositArray[depositArrayPosition()] = tokenBalance;
             if (_depositToken == weth) {
                 IWETH(weth).withdraw(tokenBalance);
-                ICurveDeposit_2token(_curveDeposit).add_liquidity{
-                    value: tokenBalance
-                }(depositArray, minimum);
+                _addLiquidityEth2Token(
+                    _curveDeposit,
+                    depositArray,
+                    minimum,
+                    tokenBalance
+                );
             } else {
                 ICurveDeposit_2token(_curveDeposit).add_liquidity(
                     depositArray,
@@ -302,6 +303,27 @@ contract StakeDaoStrategy is BaseUpgradeableStrategy {
                 minimum
             );
         }
+    }
+
+    /*
+     *   Adds native ETH to a 2-token, non-meta Curve pool. Curve pools differ here:
+     *   stableswap pools (e.g. stETH-ng) take add_liquidity(uint256[2],uint256) and
+     *   revert on the 3-argument form, while cryptoswap pools (e.g. CVX/ETH) only
+     *   accept ETH through add_liquidity(uint256[2],uint256,bool use_eth) and revert
+     *   on the 2-argument payable call. The default is the stableswap form; leaves
+     *   for pools that need use_eth override this. Kept as code rather than a
+     *   storage flag so live proxies upgrade in place without any setup call.
+     */
+    function _addLiquidityEth2Token(
+        address _curveDeposit,
+        uint256[2] memory depositArray,
+        uint256 minimum,
+        uint256 ethAmount
+    ) internal virtual {
+        ICurveDeposit_2token(_curveDeposit).add_liquidity{value: ethAmount}(
+            depositArray,
+            minimum
+        );
     }
 
     /*
