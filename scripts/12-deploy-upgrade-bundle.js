@@ -1,0 +1,86 @@
+// Deploys the implementation of every strategy in an upgrade bundle (scripts/bundles/*.js) and
+// records the addresses where scripts/11-safe-batch-strategy-upgrade.js and the rehearsal test
+// pick them up: safe-transactions/<bundle name>-implementations.json.
+//
+//   UPGRADE_BUNDLE=./scripts/bundles/2026-12-morpho-hardening.js \
+//     npx hardhat run ./scripts/12-deploy-upgrade-bundle.js --network mainnet
+//
+// Without --network it deploys on the in-process fork and records nothing - a simulation that
+// also prints the gas each deployment takes. On any other network than mainnet (a local fork
+// node, say) the addresses go to <bundle name>-implementations.<network>.json.
+//
+// It can be re-run after a failure: an implementation that is already recorded, and whose code
+// on chain matches the compiled artifact, is not deployed again.
+//
+//   UPGRADE_OUT_DIR=./safe-transactions   (default)
+
+const fs = require("fs");
+const path = require("path");
+const hre = require("hardhat");
+const { verifyImplementation } = require("./lib/strategy-upgrade-batch.js");
+
+async function main() {
+  if (!process.env.UPGRADE_BUNDLE) {
+    throw new Error("Set UPGRADE_BUNDLE to the bundle file, e.g. ./scripts/bundles/2026-12-morpho-hardening.js");
+  }
+  const bundle = require(path.resolve(process.env.UPGRADE_BUNDLE));
+  const networkName = hre.network.name;
+  const record = networkName !== "hardhat";
+  const outDir = path.resolve(process.env.UPGRADE_OUT_DIR || path.join(__dirname, "..", "safe-transactions"));
+  const outFile = path.join(
+    outDir,
+    networkName === "mainnet" ? `${bundle.name}-implementations.json` : `${bundle.name}-implementations.${networkName}.json`
+  );
+  const recorded = record && fs.existsSync(outFile) ? JSON.parse(fs.readFileSync(outFile)) : {};
+  const implNames = [...new Set(bundle.items.map(item => item.implName))];
+
+  console.log(`Bundle ${bundle.name}: ${implNames.length} implementations, network ${networkName}${record ? "" : " (simulation, nothing is recorded)"}`);
+
+  let totalGas = 0;
+  const deployedNow = [];
+  for (const implName of implNames) {
+    const artifact = await hre.artifacts.readArtifact(implName);
+    if (recorded[implName]) {
+      try {
+        const match = await verifyImplementation(hre.ethers.provider, recorded[implName], artifact);
+        console.log(`${implName}: already deployed at ${recorded[implName]} (${match})`);
+        continue;
+      } catch (e) {
+        console.log(`${implName}: ${recorded[implName]} does not hold this build, deploying again`);
+      }
+    }
+    const impl = await artifacts.require(implName).new();
+    const receipt = await web3.eth.getTransactionReceipt(impl.transactionHash);
+    totalGas += receipt.gasUsed;
+    recorded[implName] = impl.address;
+    deployedNow.push(implName);
+    if (record) {
+      // written after every deployment, so a failure further down loses nothing
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(outFile, JSON.stringify(recorded, null, 2) + "\n");
+    }
+    console.log(`${implName}: deployed at ${impl.address}, gas ${receipt.gasUsed}`);
+  }
+  console.log(`Deployed ${deployedNow.length} of ${implNames.length}, ${totalGas} gas in total.`);
+
+  if (networkName === "mainnet") {
+    for (const implName of implNames) {
+      try {
+        await hre.run("verify:verify", { address: recorded[implName] });
+      } catch (e) {
+        console.log(`${implName}: verification did not complete - ${(e.message || String(e)).split("\n")[0]}`);
+      }
+    }
+  }
+  if (record) {
+    console.log(`Addresses: ${outFile}`);
+    console.log("Next: scripts/11-safe-batch-strategy-upgrade.js with the same UPGRADE_BUNDLE.");
+  }
+}
+
+main()
+  .then(() => process.exit(0))
+  .catch(error => {
+    console.error(error.message || error);
+    process.exit(1);
+  });

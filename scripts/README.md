@@ -84,3 +84,29 @@ test_univ3: {
 ======
 Deployment complete. Add the JSON above to `harvest-api` (https://github.com/harvest-finance/harvest-api/blob/master/data/mainnet/addresses.json) repo and add entries to `tokens.js` and `pools.js`.
 ```
+
+### In-place strategy upgrades through the governance Safe
+
+An upgradable strategy proxy moves to a new implementation in two Safe transactions: `scheduleUpgrade(newImpl)`, then, more than the controller's `nextImplementationDelay()` (12 hours) later, `upgrade()`. Scripts 11 and 12 prepare both as Safe Transaction Builder files and never sign anything for the Safe.
+
+A bundle file (`./scripts/bundles/*.js`) lists the vaults, the implementation each strategy proxy moves to, and which vaults need a follow-up in the same transaction as their upgrade: a first hard work (`hardWork`), or a stop to investing (`stopInvesting`).
+
+1. Deploy the implementations. Without `--network` this is a simulation that also prints the gas (about 4,000,000 per Morpho implementation):
+```
+UPGRADE_BUNDLE=./scripts/bundles/2026-12-morpho-hardening.js npx hardhat run ./scripts/12-deploy-upgrade-bundle.js --network mainnet
+```
+The addresses are recorded in `./safe-transactions/<bundle name>-implementations.json`. The script can be re-run after a failure; what is already deployed is skipped.
+
+2. Write the two batches. This compares each deployed implementation with the compiled artifact and checks every proxy against the chain (run it without `--network`):
+```
+UPGRADE_BUNDLE=./scripts/bundles/2026-12-morpho-hardening.js npx hardhat run ./scripts/11-safe-batch-strategy-upgrade.js
+```
+It writes `<bundle name>-1-schedule.json` and `<bundle name>-2-upgrade.json` to `./safe-transactions`. For a single strategy, leave `UPGRADE_BUNDLE` out and answer the prompts.
+
+3. Rehearse on a fork at the head of the chain, with the deployed implementations, before each of the two Safe executions:
+```
+FORK_BLOCK=latest BUNDLE_IMPLS=./safe-transactions/2026-12-morpho-hardening-implementations.json npx hardhat test ./test/morpho/hardening/upgrade-bundle-rehearsal.js
+```
+The rehearsal runs both batches through the real Safe contract, shows that `upgrade()` alone changes nothing, and then deposits, hard-works and withdraws on every vault. It fails if a vault whose hard work reverts today is not flagged `hardWork` in the bundle.
+
+4. Load the files in the Safe's Transaction Builder. Execute batch 2 with the explicit gas limit the rehearsal prints, not the wallet's estimate.
