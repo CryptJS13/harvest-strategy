@@ -3,8 +3,12 @@
 // The bundle (scripts/bundles/*.js) lists live vaults and the implementation each strategy
 // proxy moves to. This file
 //   1. deploys those implementations on the fork - or takes the addresses already deployed on
-//      mainnet - and has scripts/lib/strategy-upgrade-batch.js build the two Safe batches;
-//   2. executes batch 1/2 (scheduleUpgrade) through the real Safe's execTransaction;
+//      mainnet - and has scripts/lib/strategy-upgrade-batch.js build the two Safe batches. With
+//      deployed addresses it then loads the batch files written by script 11, checks they are
+//      those same batches, and it is the files that get executed;
+//   2. executes batch 1/2 (scheduleUpgrade) through the real Safe's execTransaction - unless
+//      it is already on chain, in which case what is scheduled there must be what the bundle
+//      expects, and batch 2/2 is rehearsed against that real schedule;
 //   3. shows that upgrade() on its own changes nothing in any vault or strategy;
 //   4. executes batch 2/2 (upgrade, then the stop-investing and hard-work follow-ups) through
 //      the Safe and checks what each follow-up did - once with only the gas a wallet would
@@ -13,10 +17,13 @@
 //
 // It pins its own fork block, so hardhat.config.js does not need editing:
 //   npx hardhat test ./test/morpho/hardening/upgrade-bundle-rehearsal.js
-// Before each real Safe execution, rehearse at the head of the chain with the deployed code:
+// Before each real Safe execution, rehearse at the head of the chain with the deployed code and
+// the batch files (looked for next to BUNDLE_IMPLS, or in BUNDLE_BATCH_DIR):
 //   FORK_BLOCK=latest BUNDLE_IMPLS=./safe-transactions/<bundle name>-implementations.json \
 //     npx hardhat test ./test/morpho/hardening/upgrade-bundle-rehearsal.js
 // UPGRADE_BUNDLE=<file> picks another bundle; FORK_URL=<rpc> forks another node.
+// BUNDLE_RESCHEDULE=1: another implementation is scheduled on chain and batch 1/2 is about to be
+// executed (again) to replace it - without it, that state fails the rehearsal.
 //
 // Developed and tested at blockNumber 26553048
 
@@ -67,18 +74,23 @@ const VAULT_ABI = [
   "function underlyingBalanceWithInvestment() view returns (uint256)",
   "function vaultFractionToInvestNumerator() view returns (uint256)",
   "function vaultFractionToInvestDenominator() view returns (uint256)",
+  "function availableToInvestOut() view returns (uint256)",
   "function deposit(uint256 amount)",
   "function withdraw(uint256 numberOfShares)",
+  "function withdrawAll()",
 ];
 
 const STRATEGY_ABI = [
   "function implementation() view returns (address)",
   "function nextImplementation() view returns (address)",
   "function nextImplementationTimestamp() view returns (uint256)",
+  "function governance() view returns (address)",
+  "function controller() view returns (address)",
   "function underlying() view returns (address)",
   "function vault() view returns (address)",
   "function morphoVault() view returns (address)",
   "function rewardToken() view returns (address)",
+  "function rewardTokens(uint256) view returns (address)",
   "function strategist() view returns (address)",
   "function sell() view returns (bool)",
   "function pausedInvesting() view returns (bool)",
@@ -87,6 +99,7 @@ const STRATEGY_ABI = [
   "function currentSupplied() view returns (uint256)",
   "function investedUnderlyingBalance() view returns (uint256)",
   "function feeFloor() view returns (uint256)",
+  "function withdrawToVault(uint256 amount)",
   "event SupplyDeferred(uint256 amount)",
   "event FeeRedeemDeferred(uint256 amount)",
 ];
@@ -96,24 +109,38 @@ const CONTROLLER_ABI = [
   "function nextImplementationDelay() view returns (uint256)",
 ];
 
+// The batch files script 11 wrote for the implementations in `implsFile`. Off mainnet script 12
+// adds the network to the implementations file's name, and script 11 marks its files as a dry run.
+function batchFilesFor(implsFile) {
+  const dir = process.env.BUNDLE_BATCH_DIR ? path.resolve(process.env.BUNDLE_BATCH_DIR) : path.dirname(implsFile);
+  const suffix = path.basename(implsFile).endsWith("-implementations.json") ? ".json" : ".dryrun.json";
+  return {
+    schedule: path.join(dir, `${bundle.name}-1-schedule${suffix}`),
+    upgrade: path.join(dir, `${bundle.name}-2-upgrade${suffix}`),
+  };
+}
+
 describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`, function () {
   let accounts, governance, depositor;
   let vaults = []; // one entry per bundle item, see before()
   let batches;
-  let readyToUpgrade; // snapshot: both batches built, batch 1 executed, delay waited out
+  let readyToUpgrade; // snapshot: both batches built, batch 1 on chain, delay waited out
   let executeAt; // block time both runs of batch 2/2 are mined at, so they accrue the same interest
   let onEstimate; // what batch 2/2 did when given only the estimated gas
   let onGenerousGas;
   let rolledOut = false;
+  const implsFile = process.env.BUNDLE_IMPLS ? path.resolve(process.env.BUNDLE_IMPLS) : null;
   const strategyEvents = new ethers.utils.Interface(STRATEGY_ABI);
 
   const send = (method, params = []) => network.provider.send(method, params);
   const snapshot = () => send("evm_snapshot");
   const revertTo = id => send("evm_revert", [id]);
   const increaseTime = async seconds => { await send("evm_increaseTime", [seconds]); await send("evm_mine"); };
+  const latestTime = async () => Number((await web3.eth.getBlock("latest")).timestamp);
   const str = async promise => (await promise).toString();
-  // a getter that may not exist on the live implementation reads as "n/a" rather than failing
+  // a getter that reverts reads as "n/a" rather than failing the whole read
   const orNA = promise => promise.then(v => v.toString(), () => "n/a");
+  const errorText = e => [e.message, e.reason, e.error && e.error.message].filter(Boolean).join(" | ");
 
   async function impersonate(address) {
     await send("hardhat_impersonateAccount", [address]);
@@ -162,7 +189,9 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
     return out;
   }
 
-  // Everything an upgrade must leave exactly as it found it.
+  // What an upgrade must leave exactly as it found it, read through whichever implementation
+  // the proxy runs at the time: the vault's and the strategy's accounting, the strategy's
+  // configuration, and its balances. (The time-dependent `currentSupplied` is left out.)
   async function readState(v) {
     const state = {
       sharePrice: await orNA(v.vault.getPricePerFullShare()),
@@ -174,11 +203,16 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
       strategyIdle: (await v.underlying.balanceOf(v.proxy)).toString(),
       morphoShares: (await v.morphoShares.balanceOf(v.proxy)).toString(),
     };
-    for (const key of ["underlying", "vault", "morphoVault", "rewardToken", "strategist", "sell", "pausedInvesting", "pendingFee", "storedSupplied", "investedUnderlyingBalance"]) {
+    for (const key of ["governance", "controller", "underlying", "vault", "morphoVault", "rewardToken", "strategist", "sell", "pausedInvesting", "pendingFee", "storedSupplied", "investedUnderlyingBalance"]) {
       state[key] = await orNA(v.strategy[key]());
     }
-    // Sequential slots hold the Initializable flags and the rewardTokens array; everything else
-    // lives in hashed slots that the getters above read.
+    state.rewardTokens = [];
+    for (let i = 0; i < 16; i++) {
+      const token = await orNA(v.strategy.rewardTokens(i));
+      if (token === "n/a") break;
+      state.rewardTokens.push(token);
+    }
+    // the sequential slots, raw: the Initializable flags and what the bases declare in order
     state.slots = [];
     for (let i = 0; i < 32; i++) {
       state.slots.push(await ethers.provider.getStorageAt(v.proxy, i));
@@ -198,9 +232,18 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
     return out;
   }
 
-  async function liveHardWorkReverts(v) {
-    const controller = new ethers.Contract(v.controller, CONTROLLER_ABI, ethers.provider);
-    return controller.callStatic.doHardWork(v.item.vault, { from: governance, gasLimit: 15000000 }).then(() => false, () => true);
+  // Sends the transaction for real and takes it back: a revert with no reason looks like a
+  // success to an eth_call made through ethers.
+  async function reverts(sendTx) {
+    const id = await snapshot();
+    try {
+      await (await sendTx()).wait();
+      return false;
+    } catch (e) {
+      return true;
+    } finally {
+      await revertTo(id);
+    }
   }
 
   async function fund(v, amount) {
@@ -226,13 +269,18 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
     if (forkBlock === "latest") {
       // Resolved here rather than left to hardhat, which would fork some blocks behind the head
       // and so miss an implementation that was deployed a moment ago.
-      const head = await new ethers.providers.JsonRpcProvider(forking.jsonRpcUrl).getBlockNumber();
+      const head = await new ethers.providers.JsonRpcProvider(forking.jsonRpcUrl).getBlockNumber()
+        .catch(e => { throw new Error(batchLib.redactUrls(e.message)); });
       forking.blockNumber = process.env.FORK_URL ? head : head - 2;
     } else {
       forking.blockNumber = Number(forkBlock);
     }
     await send("hardhat_reset", [{ forking }]);
     console.log("      fork block:", await web3.eth.getBlockNumber());
+    // Until a block has been mined locally, "latest" is the forked block and a call on it runs
+    // with the forked chain's id, while transactions run with hardhat's. The hash a Safe owner
+    // approves depends on the chain id, so it has to be read and executed on the same side.
+    await send("evm_mine");
 
     accounts = await web3.eth.getAccounts();
     depositor = accounts[3];
@@ -261,7 +309,7 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
   after(restoreFork);
 
   it("builds the two Safe batches from the bundle", async function () {
-    const deployed = process.env.BUNDLE_IMPLS ? JSON.parse(fs.readFileSync(path.resolve(process.env.BUNDLE_IMPLS))) : null;
+    const deployed = implsFile ? JSON.parse(fs.readFileSync(implsFile)) : null;
     const items = [];
     let deployGas = 0;
     for (const v of vaults) {
@@ -279,7 +327,7 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
       items.push({ ...v.item, newImpl, artifact });
     }
     console.log(deployed
-      ? `      using the ${items.length} implementations in ${process.env.BUNDLE_IMPLS}`
+      ? `      using the ${items.length} implementations in ${implsFile}`
       : `      ${items.length} implementations deployed on the fork, ${deployGas} gas in total`);
 
     batches = await batchLib.buildUpgradeBatches({
@@ -299,48 +347,112 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
     assert.deepEqual(names.slice(0, items.length), items.map(() => "upgrade"));
     assert.isFalse(names.slice(items.length).includes("upgrade"));
 
+    if (implsFile) {
+      // The files the Safe will be given must be these batches; from here on it is the files
+      // that are executed.
+      const files = batchFilesFor(implsFile);
+      for (const [which, file] of Object.entries(files)) {
+        assert.isTrue(fs.existsSync(file), `${file} not found: write the batches with scripts/11-safe-batch-strategy-upgrade.js first`);
+        const loaded = JSON.parse(fs.readFileSync(file));
+        assert.equal(batchLib.calculateChecksum(loaded), loaded.meta.checksum, `${file}: checksum does not match the content`);
+        assert.equal(loaded.chainId, "1", `${file}: not a mainnet batch`);
+        assert.equal(loaded.meta.createdFromSafeAddress.toLowerCase(), governance.toLowerCase(), `${file}: made for another Safe`);
+        assert.deepEqual(loaded.transactions, batches[which].transactions, `${file} is not what the bundle and BUNDLE_IMPLS produce now: write it again with script 11`);
+        batches[which] = loaded;
+        console.log(`      executing ${file}`);
+      }
+    }
+
+    const governanceSigner = ethers.provider.getSigner(governance);
     for (const v of vaults) {
       const row = batches.report.find(r => r.vault.toLowerCase() === v.item.vault.toLowerCase());
       assert.equal(row.strategyProxy.toLowerCase(), v.proxy.toLowerCase());
-      v.liveHardWorkReverts = await liveHardWorkReverts(v);
+      const controller = new ethers.Contract(v.controller, CONTROLLER_ABI, governanceSigner);
+      v.liveHardWorkReverts = await reverts(() => controller.doHardWork(v.item.vault, { gasLimit: 15000000 }));
+      // Can the strategy get out of its Morpho vault - all of it, and failing that, 1% of it? A
+      // lending market at high utilization refuses the first for a while and is no cause for
+      // alarm; one that refuses the second is not paying out.
+      v.liveExitReverts = await reverts(() => v.vault.connect(governanceSigner).withdrawAll({ gasLimit: 15000000 }));
+      const onePercent = (await v.strategy.currentSupplied()).div(100);
+      v.livePayoutReverts = v.liveExitReverts && !onePercent.isZero() &&
+        await reverts(() => v.strategy.connect(governanceSigner).withdrawToVault(onePercent, { gasLimit: 15000000 }));
+      const exit = !v.liveExitReverts ? "ok" : v.livePayoutReverts ? "REVERTS, as does withdrawing 1%" : "REVERTS (1% can be withdrawn)";
       console.log(
-        `      ${v.item.id.padEnd(17)} ${v.proxy} -> ${row.newImpl} (${row.codeMatch})` +
-        ` invest ${row.vaultFractionToInvest}, live hard work ${v.liveHardWorkReverts ? "REVERTS" : "ok"}` +
+        `      ${v.item.id.padEnd(17)} ${v.proxy} -> ${row.newImpl} (${row.codeMatch}) invest ${row.vaultFractionToInvest},` +
+        ` live hard work ${v.liveHardWorkReverts ? "REVERTS" : "ok"}, live withdrawAll ${exit}` +
         `${v.item.hardWork ? ", +hardWork" : ""}${v.item.stopInvesting ? ", +stopInvesting" : ""}`
       );
+      if (v.item.stopInvesting && !v.livePayoutReverts) {
+        console.log(`      NOTE ${v.item.id}: its Morpho vault pays out again, at least in part - stopInvesting may no longer be wanted`);
+      } else if (v.liveExitReverts && !v.item.stopInvesting) {
+        console.log(`      NOTE ${v.item.id}: its Morpho vault cannot pay the whole position out right now`);
+      }
     }
     // A vault whose hard work fails today has stale books, and the upgrade is what lets the next
     // hard work through: that hard work belongs in the same transaction as the upgrade.
-    const unflagged = vaults.filter(v => v.liveHardWorkReverts && !v.item.hardWork).map(v => v.item.id);
-    assert.deepEqual(unflagged, [], "live hard work reverts on vaults the bundle does not flag `hardWork`");
+    const noHardWork = vaults.filter(v => v.liveHardWorkReverts && !v.item.hardWork).map(v => v.item.id);
+    assert.deepEqual(noHardWork, [], "live hard work reverts on vaults the bundle does not flag `hardWork`");
+    // A strategy whose Morpho vault is not paying out must not be sent more.
+    const stillInvesting = vaults.filter(v => v.livePayoutReverts && !v.item.stopInvesting).map(v => v.item.id);
+    assert.deepEqual(stillInvesting, [], "the Morpho vault pays out nothing, not even 1% of the position, on vaults the bundle does not flag `stopInvesting`");
   });
 
   it("batch 1/2: the Safe schedules every upgrade, and batch 2/2 cannot run before the delay", async function () {
     assert.isOk(batches, "the batches were not built");
-    // only governance can schedule
-    const first = batches.schedule.transactions[0];
-    let strangerScheduled = true;
-    try {
-      await web3.eth.sendTransaction({ from: accounts[2], to: first.to, data: batchLib.encodeBatchTx(first), gas: 3000000 });
-    } catch (e) { strangerScheduled = false; }
-    assert.isFalse(strangerScheduled, "a stranger scheduled an upgrade");
 
-    const scheduled = await execBatchThroughSafe(batches.schedule);
-    console.log(`      batch 1/2 executed by the Safe (${scheduled.threshold} owner approvals), gas ${scheduled.receipt.gasUsed.toString()}`);
-    const now = (await web3.eth.getBlock("latest")).timestamp;
+    // What is scheduled on chain already? upgrade() takes no argument: it moves a proxy to
+    // whatever is scheduled, so with deployed implementations that must be the bundle's.
+    let onChain = 0;
     for (const v of vaults) {
-      assert.equal((await v.strategy.nextImplementation()).toLowerCase(), v.newImpl.toLowerCase(), `${v.item.id}: not scheduled`);
-      assert.equal((await v.strategy.nextImplementationTimestamp()).toNumber() - now, batches.delaySeconds, `${v.item.id}: delay is not the controller's`);
+      const pending = await v.strategy.nextImplementation();
+      if (pending === ethers.constants.AddressZero) continue;
+      if (pending.toLowerCase() === v.newImpl.toLowerCase()) {
+        onChain++;
+      } else if (implsFile && !process.env.BUNDLE_RESCHEDULE) {
+        assert.fail(
+          `${v.item.id}: ${pending} is scheduled on chain, the bundle expects ${v.newImpl}. ` +
+          "Batch 2/2 would upgrade to what is scheduled. If batch 1/2 is about to be executed to replace it, set BUNDLE_RESCHEDULE=1."
+        );
+      } else {
+        console.log(`      NOTE ${v.item.id}: ${pending} is scheduled on chain; this run schedules its own fork deployment over it`);
+      }
     }
 
-    let early = true;
-    try { await execBatchThroughSafe(batches.upgrade); } catch (e) { early = false; }
-    assert.isFalse(early, "batch 2/2 went through before the delay");
-    for (const v of vaults) {
-      assert.equal((await v.strategy.implementation()).toLowerCase(), v.liveImpl.toLowerCase(), `${v.item.id}: upgraded early`);
+    let readyAt;
+    if (onChain === vaults.length) {
+      readyAt = 0;
+      for (const v of vaults) readyAt = Math.max(readyAt, (await v.strategy.nextImplementationTimestamp()).toNumber());
+      console.log(`      batch 1/2 is already on chain for all ${onChain} proxies: rehearsing batch 2/2 against that schedule (upgradeable after ${readyAt})`);
+    } else {
+      // only governance can schedule
+      const first = batches.schedule.transactions[0];
+      let stranger = "scheduled";
+      try {
+        await web3.eth.sendTransaction({ from: accounts[2], to: first.to, data: batchLib.encodeBatchTx(first), gas: 3000000 });
+      } catch (e) { stranger = errorText(e); }
+      assert.isTrue(stranger.includes("Not governance"), `a stranger's scheduleUpgrade did not fail on the governance check: ${stranger.slice(0, 300)}`);
+
+      const scheduled = await execBatchThroughSafe(batches.schedule);
+      console.log(`      batch 1/2 executed by the Safe (${scheduled.threshold} owner approvals), gas ${scheduled.receipt.gasUsed.toString()}`);
+      const now = await latestTime();
+      readyAt = now + batches.delaySeconds;
+      for (const v of vaults) {
+        assert.equal((await v.strategy.nextImplementation()).toLowerCase(), v.newImpl.toLowerCase(), `${v.item.id}: not scheduled`);
+        assert.equal((await v.strategy.nextImplementationTimestamp()).toNumber(), readyAt, `${v.item.id}: delay is not the controller's`);
+      }
     }
 
-    await increaseTime(batches.delaySeconds + 60);
+    if ((await latestTime()) < readyAt) {
+      let early = "executed";
+      try { await execBatchThroughSafe(batches.upgrade); } catch (e) { early = errorText(e); }
+      assert.isTrue(early.includes("GS013"), `batch 2/2 before the delay did not fail inside the Safe: ${early.slice(0, 300)}`);
+      for (const v of vaults) {
+        assert.equal((await v.strategy.implementation()).toLowerCase(), v.liveImpl.toLowerCase(), `${v.item.id}: upgraded early`);
+      }
+      await increaseTime(readyAt - (await latestTime()) + 60);
+    } else {
+      console.log("      the delay has already passed on chain");
+    }
     readyToUpgrade = await snapshot();
   });
 
@@ -372,7 +484,7 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
   it("batch 2/2: the Safe upgrades every proxy and runs the follow-ups in the same transaction", async function () {
     assert.isOk(readyToUpgrade, "batch 1/2 did not complete");
     for (const v of vaults) v.before = await readState(v);
-    executeAt = (await web3.eth.getBlock("latest")).timestamp + 3600;
+    executeAt = (await latestTime()) + 3600;
 
     // First with exactly the gas limit a wallet would propose. The estimate is the least gas the
     // whole transaction completes with - which can still leave a call the strategy wraps in
@@ -395,7 +507,7 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
     onGenerousGas = await outcome(executed.receipt);
     const recommended = Math.min(Math.max(2 * gasUsed, Math.ceil(1.5 * estimate)), 16000000);
     console.log(`      batch 2/2 executed by the Safe: ${batches.upgrade.transactions.length} calls, gas used ${gasUsed}, node estimate ${estimate}`);
-    console.log(`      execute it on mainnet with an explicit gas limit of ${recommended}`);
+    console.log(`      execute it on mainnet with an explicit gas limit of ${recommended} (safeTxGas left at 0)`);
     assert.isBelow(gasUsed * 2, TX_GAS_CAP, "batch 2/2 needs splitting: twice its gas does not fit under the per-transaction cap");
 
     for (let i = 0; i < vaults.length; i++) {
@@ -425,6 +537,15 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
           ` pendingFee ${v.before.pendingFee} -> ${after.pendingFee}${events.length ? ", " + events.join(" ") : ""}`
         );
         assert.notEqual(after.sharePrice, "n/a", `${id}: share price unreadable after the hard work`);
+        assert.isTrue(new BigNumber(after.sharePrice).gt(0), `${id}: share price is zero after the hard work`);
+        if (events.some(e => e.startsWith("FeeRedeemDeferred"))) {
+          // the Morpho vault refused the fee: the hard work rolls its accrual back and books nothing
+          assert.equal(after.storedSupplied, v.before.storedSupplied, `${id}: a refused hard work moved the books`);
+          assert.equal(after.pendingFee, v.before.pendingFee, `${id}: a refused hard work left a fee accrued`);
+        } else {
+          // a completed hard work books exactly what the Morpho vault says the position is worth
+          assert.equal(after.storedSupplied, await str(v.strategy.currentSupplied()), `${id}: the books do not match the Morpho position after the hard work`);
+        }
         if (v.item.reprices) {
           assert.isTrue(drop, `${id}: expected the first hard work to mark the share price down`);
         } else {
@@ -454,51 +575,57 @@ describe(`Upgrade bundle ${bundle.name}: rehearsal through the governance Safe`,
       try {
         const controller = new ethers.Contract(v.controller, CONTROLLER_ABI, ethers.provider.getSigner(governance));
         const farmer = ethers.provider.getSigner(depositor);
+        const morphoShares = async () => new BigNumber((await v.morphoShares.balanceOf(v.proxy)).toString());
         const amount = depositAmount(v);
         await fund(v, amount);
         await v.underlying.approve(item.vault, amount, { from: depositor });
         const sharesBefore = await v.vault.balanceOf(depositor);
         await (await v.vault.connect(farmer).deposit(amount)).wait();
         const shares = (await v.vault.balanceOf(depositor)).sub(sharesBefore);
-        const morphoSharesBefore = new BigNumber((await v.morphoShares.balanceOf(v.proxy)).toString());
+        const suppliedBefore = await morphoShares();
+        // what the first hard work will offer the Morpho vault: the part of the deposit the
+        // vault does not keep as its buffer, plus whatever the strategy already holds idle
+        const offered = new BigNumber(await str(v.vault.availableToInvestOut()))
+          .plus((await v.underlying.balanceOf(v.proxy)).toString());
 
         const notes = [];
         let price = new BigNumber(await str(v.vault.getPricePerFullShare()));
         for (const wait of [0, 24 * 3600]) {
           if (wait) await increaseTime(wait);
           const receipt = await (await controller.doHardWork(item.vault, { gasLimit: 15000000 })).wait();
+          const events = deferrals(receipt, v.proxy);
           const next = new BigNumber(await str(v.vault.getPricePerFullShare()));
-          notes.push(`hard work gas ${receipt.gasUsed.toString()}${deferrals(receipt, v.proxy).map(e => " " + e).join("")}`);
+          notes.push(`hard work gas ${receipt.gasUsed.toString()}${events.map(e => " " + e).join("")}`);
           assert.isTrue(next.gte(price), `${item.id}: share price fell on a hard work`);
           price = next;
-        }
-        const morphoSharesAfter = new BigNumber((await v.morphoShares.balanceOf(v.proxy)).toString());
 
-        const balanceBefore = new BigNumber((await v.underlying.balanceOf(depositor)).toString());
-        const tolerance = new BigNumber(amount).times(1e-6).plus(2);
-        if (item.stopInvesting) {
-          // The Morpho vault cannot pay out: the deposit must not have gone into it, and it is
-          // the vault's own balance that has to cover the depositor.
-          assert.isTrue(morphoSharesAfter.lte(morphoSharesBefore), `${item.id}: a deposit was supplied to a vault that cannot pay out`);
-          assert.isTrue(new BigNumber(await str(v.vault.underlyingBalanceInVault())).gte(amount), `${item.id}: the deposit left the vault`);
-          let exit = "ok";
-          try {
-            await (await v.vault.connect(farmer).withdraw(shares, { gasLimit: 15000000 })).wait();
-          } catch (e) {
-            // the claim outgrew the vault's balance by interest that is stuck in the Morpho vault
-            exit = "reverts for all shares";
-            const part = shares.mul(999).div(1000);
-            await (await v.vault.connect(farmer).withdraw(part, { gasLimit: 15000000 })).wait();
+          if (wait) continue;
+          // where did the deposit go on the first hard work?
+          const supplied = await morphoShares();
+          const deferred = events.some(e => e.startsWith("SupplyDeferred"));
+          if (item.stopInvesting) {
+            // The Morpho vault cannot pay out: the deposit must not go into it, and it is the
+            // vault's own balance that has to cover the depositor.
+            assert.isTrue(supplied.lte(suppliedBefore), `${item.id}: a deposit was supplied to a vault that cannot pay out`);
+            assert.isTrue(new BigNumber(await str(v.vault.underlyingBalanceInVault())).gte(amount), `${item.id}: the deposit left the vault`);
+          } else if (offered.eq(0)) {
+            notes.push("nothing to invest: the deposit stays in the vault's buffer");
+            assert.isFalse(deferred, `${item.id}: a supply was deferred although nothing was offered`);
+          } else if (item.depositsDeferred) {
+            assert.isTrue(deferred, `${item.id}: its Morpho vault takes deposits again - drop \`depositsDeferred\``);
+          } else {
+            assert.isFalse(deferred, `${item.id}: the Morpho vault did not take the deposit - flag it \`depositsDeferred\` if that is expected`);
+            assert.isTrue(supplied.gt(suppliedBefore), `${item.id}: the hard work supplied nothing`);
           }
-          const got = new BigNumber((await v.underlying.balanceOf(depositor)).toString()).minus(balanceBefore);
-          notes.push(`exit ${exit}, got ${got.toFixed()} of ${amount}`);
-          assert.isTrue(got.gte(new BigNumber(amount).times(0.998)), `${item.id}: the depositor got back less than 99.8%`);
-        } else {
-          await (await v.vault.connect(farmer).withdraw(shares, { gasLimit: 15000000 })).wait();
-          const got = new BigNumber((await v.underlying.balanceOf(depositor)).toString()).minus(balanceBefore);
-          notes.push(`got ${got.toFixed()} of ${amount}`);
-          assert.isTrue(got.plus(tolerance).gte(amount), `${item.id}: the depositor got back less than they put in`);
         }
+
+        // Whatever the Morpho vault did with it, the depositor gets out in full.
+        const balanceBefore = new BigNumber((await v.underlying.balanceOf(depositor)).toString());
+        await (await v.vault.connect(farmer).withdraw(shares, { gasLimit: 15000000 })).wait();
+        const got = new BigNumber((await v.underlying.balanceOf(depositor)).toString()).minus(balanceBefore);
+        notes.push(`got ${got.toFixed()} of ${amount}`);
+        const tolerance = new BigNumber(amount).times(1e-6).plus(2);
+        assert.isTrue(got.plus(tolerance).gte(amount), `${item.id}: the depositor got back less than they put in`);
         console.log(`      ${notes.join(" | ")}`);
       } finally {
         await revertTo(id);

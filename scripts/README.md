@@ -89,24 +89,26 @@ Deployment complete. Add the JSON above to `harvest-api` (https://github.com/har
 
 An upgradable strategy proxy moves to a new implementation in two Safe transactions: `scheduleUpgrade(newImpl)`, then, more than the controller's `nextImplementationDelay()` (12 hours) later, `upgrade()`. Scripts 11 and 12 prepare both as Safe Transaction Builder files and never sign anything for the Safe.
 
-A bundle file (`./scripts/bundles/*.js`) lists the vaults, the implementation each strategy proxy moves to, and which vaults need a follow-up in the same transaction as their upgrade: a first hard work (`hardWork`), or a stop to investing (`stopInvesting`).
+A bundle file (`./scripts/bundles/*.js`) lists the vaults, the implementation each strategy proxy moves to, and which vaults need a follow-up in the same transaction as their upgrade: a first hard work (`hardWork`), or a stop to investing (`stopInvesting`). It also pins the build of every implementation (`codeHash`): both scripts refuse an artifact compiled from another state of the source.
 
-1. Deploy the implementations. Without `--network` this is a simulation that also prints the gas (about 4,000,000 per Morpho implementation):
+1. Deploy the implementations. Without `--network` this is a simulation that records nothing and prints the gas (about 4,000,000 per Morpho implementation):
 ```
 UPGRADE_BUNDLE=./scripts/bundles/2026-12-morpho-hardening.js npx hardhat run ./scripts/12-deploy-upgrade-bundle.js --network mainnet
 ```
-The addresses are recorded in `./safe-transactions/<bundle name>-implementations.json`. The script can be re-run after a failure; what is already deployed is skipped.
+The addresses are recorded in `./safe-transactions/<bundle name>-implementations.json`. The script can be re-run after a failure; what is already deployed is skipped. If a recorded address does not hold the build it stops, because that address may already be scheduled; `UPGRADE_REDEPLOY=1` replaces it, and batch 1 then has to be written and executed again.
 
-2. Write the two batches. This compares each deployed implementation with the compiled artifact and checks every proxy against the chain (run it without `--network`):
+2. Write the two batches. This compares each deployed implementation with the compiled artifact, checks that it is the proxy's own leaf, and checks every proxy against the chain (run it without `--network`):
 ```
 UPGRADE_BUNDLE=./scripts/bundles/2026-12-morpho-hardening.js npx hardhat run ./scripts/11-safe-batch-strategy-upgrade.js
 ```
-It writes `<bundle name>-1-schedule.json` and `<bundle name>-2-upgrade.json` to `./safe-transactions`. For a single strategy, leave `UPGRADE_BUNDLE` out and answer the prompts.
+It writes `<bundle name>-1-schedule.json` and `<bundle name>-2-upgrade.json` to `./safe-transactions`, and says what is already scheduled on chain. For a single strategy, leave `UPGRADE_BUNDLE` out and answer the prompts.
 
-3. Rehearse on a fork at the head of the chain, with the deployed implementations, before each of the two Safe executions:
+3. Rehearse on a fork at the head of the chain, with the deployed implementations and those two files, before each of the two Safe executions:
 ```
 FORK_BLOCK=latest BUNDLE_IMPLS=./safe-transactions/2026-12-morpho-hardening-implementations.json npx hardhat test ./test/morpho/hardening/upgrade-bundle-rehearsal.js
 ```
-The rehearsal runs both batches through the real Safe contract, shows that `upgrade()` alone changes nothing, and then deposits, hard-works and withdraws on every vault. It fails if a vault whose hard work reverts today is not flagged `hardWork` in the bundle.
+The rehearsal executes the batch files through the real Safe contract, shows that `upgrade()` alone changes nothing, and then deposits, hard-works and withdraws on every vault. Once batch 1 is on chain it rehearses batch 2 against what is really scheduled, and fails if that is not the bundle's implementation (`upgrade()` takes no argument). It also fails if a vault whose hard work reverts today is not flagged `hardWork`, or one whose Morpho vault pays out nothing is not flagged `stopInvesting`. The first run at a new block fetches a lot of chain state and can take half an hour; `FORK_BLOCK=<number>` repeats a run from the cache.
 
-4. Load the files in the Safe's Transaction Builder. Execute batch 2 with the explicit gas limit the rehearsal prints, not the wallet's estimate.
+4. Load the files in the Safe's Transaction Builder. Execute batch 2 with the explicit gas limit the rehearsal prints, not the wallet's estimate, and leave `safeTxGas` at 0.
+
+A dry run of all of this against a local fork node: `--network localhost` for script 12, `UPGRADE_RPC_URL=http://127.0.0.1:8545` for script 11 (it then names its files `.dryrun.json`), and `FORK_URL=http://127.0.0.1:8545 FORK_BLOCK=latest` with `BUNDLE_IMPLS=<the .localhost.json file>` for the rehearsal.

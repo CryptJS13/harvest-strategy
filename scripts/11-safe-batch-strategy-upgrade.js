@@ -12,7 +12,6 @@
 //
 //   UPGRADE_VAULTS=0x...,0x...  UPGRADE_IMPL_NAMES=Name1,Name2  UPGRADE_NEW_IMPLS=0x...,0x...
 //   UPGRADE_BATCH_NAME=weth-strategy-upgrade   (file name prefix, default "strategy-upgrade")
-//   UPGRADE_RPC_URL=http://127.0.0.1:8545      (a fork, for a dry run; default: mainnet)
 //   UPGRADE_OUT_DIR=./safe-transactions        (default)
 //
 // Or for a whole bundle (scripts/bundles/*.js), whose implementations were deployed with
@@ -22,6 +21,10 @@
 //   UPGRADE_BUNDLE=./scripts/bundles/2026-12-morpho-hardening.js
 //   UPGRADE_IMPLS_FILE=<json of implName -> address>
 //                      (default: <out dir>/<bundle name>-implementations.json)
+//
+// A dry run against a fork: UPGRADE_RPC_URL=http://127.0.0.1:8545. Its files are named
+// <name>-1-schedule.dryrun.json and <name>-2-upgrade.dryrun.json, so they can never be taken
+// for, or overwrite, the ones meant for the Safe.
 
 const fs = require("fs");
 const path = require("path");
@@ -29,12 +32,12 @@ const prompt = require("prompt");
 const hre = require("hardhat");
 const { ethers } = require("ethers");
 const addresses = require("../test/test-config.js");
-const { buildUpgradeBatches } = require("./lib/strategy-upgrade-batch.js");
+const { buildUpgradeBatches, redactUrls } = require("./lib/strategy-upgrade-batch.js");
 
 const split = v => v.split(",").map(s => s.trim()).filter(Boolean);
 
-// [{ vault, implName, newImpl, stopInvesting, hardWork }] from a bundle file and the addresses
-// its implementations were deployed at.
+// [{ vault, implName, newImpl, codeHash, stopInvesting, hardWork }] from a bundle file and the
+// addresses its implementations were deployed at.
 function bundleEntries(bundle, outDir) {
   const implsFile = path.resolve(process.env.UPGRADE_IMPLS_FILE || path.join(outDir, `${bundle.name}-implementations.json`));
   if (!fs.existsSync(implsFile)) {
@@ -70,11 +73,12 @@ async function main() {
   const bundle = process.env.UPGRADE_BUNDLE ? require(path.resolve(process.env.UPGRADE_BUNDLE)) : null;
   const entries = bundle ? bundleEntries(bundle, outDir) : await promptedEntries();
 
-  const rpcUrl = process.env.UPGRADE_RPC_URL || hre.config.networks.mainnet.url;
-  const provider = new ethers.providers.JsonRpcProvider(rpcUrl);
+  const dryRun = Boolean(process.env.UPGRADE_RPC_URL);
+  const provider = new ethers.providers.JsonRpcProvider(process.env.UPGRADE_RPC_URL || hre.config.networks.mainnet.url);
   const { chainId } = await provider.getNetwork();
+  if (!dryRun && chainId !== 1) throw new Error(`the configured mainnet RPC answers for chain ${chainId}`);
   const block = await provider.getBlock("latest");
-  console.log(`Chain ${chainId}, block ${block.number}${process.env.UPGRADE_RPC_URL ? " (custom RPC - dry run)" : ""}`);
+  console.log(`Chain ${chainId}, block ${block.number}${dryRun ? " (UPGRADE_RPC_URL - dry run)" : ""}`);
 
   const items = [];
   for (const entry of entries) {
@@ -102,19 +106,31 @@ async function main() {
     code: r.codeMatch,
     invest: r.vaultFractionToInvest,
     followUps: [r.stopInvesting ? "stopInvesting" : "", r.hardWork ? "hardWork" : ""].filter(Boolean).join(" + "),
+    scheduled: r.alreadyScheduled === null ? "-" : r.scheduledIsNewImpl ? "newImpl" : r.alreadyScheduled,
   })));
   for (const r of report) {
     if (r.codeMatch !== "exact") {
       console.log(`WARNING ${r.newImpl}: code matches the artifact except for the metadata hash - it was compiled from a different checkout of the same source.`);
     }
-    if (r.alreadyScheduled) {
-      console.log(`WARNING ${r.strategyProxy}: an upgrade to ${r.alreadyScheduled} is already scheduled and will be replaced.`);
+    if (r.alreadyScheduled && !r.scheduledIsNewImpl) {
+      console.log(
+        `WARNING ${r.strategyProxy}: ${r.alreadyScheduled} is scheduled, not ${r.newImpl}. upgrade() takes no argument: ` +
+        `batch 2/2 would move the proxy to ${r.alreadyScheduled} unless batch 1/2 is executed (again) first.`
+      );
     }
+  }
+  const scheduled = report.filter(r => r.scheduledIsNewImpl);
+  if (scheduled.length === report.length) {
+    const from = new Date((Math.max(...report.map(r => r.upgradeableAt)) + 1) * 1000).toISOString();
+    console.log(`Batch 1/2 is already on chain for every proxy; batch 2/2 can be executed from ${from}. Executing 1/2 again would restart the delay.`);
+  } else if (scheduled.length > 0) {
+    console.log(`${scheduled.length} of ${report.length} proxies already have their new implementation scheduled; executing 1/2 restarts the delay for those.`);
   }
 
   fs.mkdirSync(outDir, { recursive: true });
-  const scheduleFile = path.join(outDir, `${name}-1-schedule.json`);
-  const upgradeFile = path.join(outDir, `${name}-2-upgrade.json`);
+  const suffix = dryRun ? ".dryrun.json" : ".json";
+  const scheduleFile = path.join(outDir, `${name}-1-schedule${suffix}`);
+  const upgradeFile = path.join(outDir, `${name}-2-upgrade${suffix}`);
   fs.writeFileSync(scheduleFile, JSON.stringify(schedule, null, 2) + "\n");
   fs.writeFileSync(upgradeFile, JSON.stringify(upgrade, null, 2) + "\n");
 
@@ -124,8 +140,8 @@ async function main() {
   if (report.some(r => r.hardWork)) {
     console.log(
       "2/2 runs hard works. Rehearse it on a fork right before executing and give the execution an explicit\n" +
-      "gas limit of about twice what the rehearsal used: a wallet's estimate can be just enough for the\n" +
-      "transaction to go through while starving a call the strategy is allowed to skip."
+      "gas limit of about twice what the rehearsal used, leaving safeTxGas at 0: a wallet's estimate can be just\n" +
+      "enough for the transaction to go through while starving a call the strategy is allowed to skip."
     );
   }
 }
@@ -133,6 +149,6 @@ async function main() {
 main()
   .then(() => process.exit(0))
   .catch(error => {
-    console.error(error.message || error);
+    console.error(redactUrls(error.message || error));
     process.exit(1);
   });

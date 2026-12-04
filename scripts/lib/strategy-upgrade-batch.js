@@ -31,6 +31,8 @@ const ABI = {
     "function nextImplementation() view returns (address)",
     "function nextImplementationTimestamp() view returns (uint256)",
     "function vault() view returns (address)",
+    "function underlying() view returns (address)",
+    "function morphoVault() view returns (address)",
     "function governance() view returns (address)",
     "function scheduleUpgrade(address impl)",
     "function upgrade()",
@@ -189,6 +191,11 @@ function safeExecParams(batch) {
 
 // ---- Checks ----
 
+// An RPC error from ethers quotes the URL it was talking to, API key included.
+function redactUrls(text) {
+  return String(text).replace(/https?:\/\/[^\s"')]+/g, "<url>");
+}
+
 // Solidity appends CBOR metadata to runtime code; its length is in the last two bytes.
 function stripMetadata(code) {
   const hex = code.toLowerCase().replace(/^0x/, "");
@@ -198,21 +205,47 @@ function stripMetadata(code) {
   return cut > 0 ? hex.slice(0, cut) : hex;
 }
 
+// Identifies compiled logic whichever checkout it was built in: the hash of the runtime code
+// without its metadata. A bundle pins it per implementation, so that a build from another
+// state of the source cannot be deployed or scheduled under the same contract name.
+function codeHash(code) {
+  return ethers.utils.keccak256("0x" + stripMetadata(code));
+}
+
 // Compares the code at `address` with the compiled artifact.
-// Returns "exact", "metadata-only" (same code, different source/metadata hash) or throws.
+// Returns "exact", "metadata-only" (same code, different source/metadata hash) or throws an
+// error whose `code` is NO_CODE or CODE_MISMATCH; anything else thrown is the RPC failing.
 async function verifyImplementation(provider, address, artifact) {
   const live = (await provider.getCode(address)).toLowerCase();
-  if (live === "0x") throw new Error(`No code at ${address}`);
+  if (live === "0x") throw Object.assign(new Error(`No code at ${address}`), { code: "NO_CODE" });
   const expected = artifact.deployedBytecode.toLowerCase();
   if (live === expected) return "exact";
   if (stripMetadata(live) === stripMetadata(expected)) return "metadata-only";
-  throw new Error(
-    `Code at ${address} does not match artifact ${artifact.contractName} ` +
-    `(${(live.length - 2) / 2} bytes on chain, ${(expected.length - 2) / 2} bytes compiled)`
+  throw Object.assign(
+    new Error(
+      `Code at ${address} does not match artifact ${artifact.contractName} ` +
+      `(${(live.length - 2) / 2} bytes on chain, ${(expected.length - 2) / 2} bytes compiled)`
+    ),
+    { code: "CODE_MISMATCH" }
   );
 }
 
-// items: [{ vault, implName, newImpl, artifact, stopInvesting, hardWork }]
+// Fails unless `tx` would go through when sent by `from` right now. This estimates gas rather
+// than using eth_call: ethers v5 hands back the revert data of a failed eth_call as if it were
+// the call's result, so an eth_call "check" can never fail.
+async function mustSucceed(provider, from, tx, what) {
+  try {
+    await provider.estimateGas({ from, to: tx.to, data: encodeBatchTx(tx) });
+  } catch (e) {
+    const reason = e.reason || (e.error && e.error.reason) || e.code || "reverted";
+    throw new Error(`${what} would revert when sent by ${from}: ${redactUrls(reason)}`);
+  }
+}
+
+// An address as it appears in compiled code: the optimizer drops leading zero bytes.
+const asLiteral = address => address.toLowerCase().replace(/^0x/, "").replace(/^(00)+/, "");
+
+// items: [{ vault, implName, newImpl, artifact, codeHash, stopInvesting, hardWork, skipLeafCheck }]
 // Verifies every item against chain state and returns { schedule, upgrade, report }.
 async function buildUpgradeBatches({ provider, items, name, expectedSafe, createdAt }) {
   const report = [];
@@ -220,6 +253,7 @@ async function buildUpgradeBatches({ provider, items, name, expectedSafe, create
   const upgradeTxs = [];
   const stopTxs = [];
   const hardWorkTxs = [];
+  const seen = new Set();
   let safe = null;
   let delay = null;
 
@@ -231,6 +265,12 @@ async function buildUpgradeBatches({ provider, items, name, expectedSafe, create
     const controllerAddress = await vault.controller();
     const controller = new ethers.Contract(controllerAddress, ABI.controller, provider);
     const itemDelay = (await controller.nextImplementationDelay()).toNumber();
+
+    // Twice in one bundle, the second upgrade() finds nothing scheduled and takes batch 2 down.
+    for (const address of [item.vault, proxyAddress]) {
+      if (seen.has(address.toLowerCase())) throw new Error(`${address} appears twice in the bundle`);
+      seen.add(address.toLowerCase());
+    }
 
     if (expectedSafe && governance.toLowerCase() !== expectedSafe.toLowerCase()) {
       throw new Error(`${item.vault}: governance ${governance} is not the expected Safe ${expectedSafe}`);
@@ -249,20 +289,46 @@ async function buildUpgradeBatches({ provider, items, name, expectedSafe, create
       throw new Error(`${proxyAddress}: already running ${item.newImpl}`);
     }
     const pending = await proxy.nextImplementation();
+
+    // The artifact is the reviewed build, and the code on chain is the artifact.
+    if (item.codeHash && codeHash(item.artifact.deployedBytecode) !== item.codeHash.toLowerCase()) {
+      throw new Error(
+        `${item.implName}: the compiled artifact is not the build this bundle pins ` +
+        `(code hash ${codeHash(item.artifact.deployedBytecode)}, expected ${item.codeHash}) - wrong checkout?`
+      );
+    }
     const codeMatch = await verifyImplementation(provider, item.newImpl, item.artifact);
+    const code = (await provider.getCode(item.newImpl)).toLowerCase();
 
     // The new implementation must expose the functions the proxy needs to complete an upgrade.
     const selectors = ["shouldUpgrade()", "finalizeUpgrade()", "scheduleUpgrade(address)"].map(
       s => ethers.utils.id(s).slice(2, 10)
     );
-    const code = (await provider.getCode(item.newImpl)).toLowerCase();
     for (const s of selectors) {
       if (!code.includes(s)) throw new Error(`${item.newImpl}: selector ${s} not found in code`);
     }
 
+    // And it must be this proxy's own leaf. A leaf hard-codes its underlying and, for a Morpho
+    // strategy, its Morpho vault; another leaf - or the same market on another base, which
+    // would read the proxy's storage differently - carries other addresses.
+    if (!item.skipLeafCheck) {
+      const literals = { underlying: await proxy.underlying() };
+      try {
+        literals.morphoVault = await proxy.morphoVault();
+      } catch (e) { /* not a Morpho strategy */ }
+      for (const [what, address] of Object.entries(literals)) {
+        if (!code.includes(asLiteral(address))) {
+          throw new Error(
+            `${item.implName} at ${item.newImpl} is not the leaf of ${proxyAddress}: ` +
+            `the proxy's ${what} ${address} does not occur in its code`
+          );
+        }
+      }
+    }
+
     // scheduleUpgrade must be callable by the Safe right now.
     const schedule = scheduleTx(proxyAddress, item.newImpl);
-    await provider.call({ from: governance, to: schedule.to, data: encodeBatchTx(schedule) });
+    await mustSucceed(provider, governance, schedule, `${proxyAddress}: scheduleUpgrade`);
 
     scheduleTxs.push(schedule);
     upgradeTxs.push(upgradeTx(proxyAddress));
@@ -276,7 +342,7 @@ async function buildUpgradeBatches({ provider, items, name, expectedSafe, create
         throw new Error(`${item.newImpl}: no pauseInvesting() in the new implementation`);
       }
       const setFraction = setVaultFractionToInvestTx(item.vault, 0, denominator.toString());
-      await provider.call({ from: governance, to: setFraction.to, data: encodeBatchTx(setFraction) });
+      await mustSucceed(provider, governance, setFraction, `${item.vault}: setVaultFractionToInvest`);
       stopTxs.push(setFraction, pauseInvestingTx(proxyAddress));
     }
     if (item.hardWork) {
@@ -288,6 +354,7 @@ async function buildUpgradeBatches({ provider, items, name, expectedSafe, create
       hardWorkTxs.push(doHardWorkTx(controllerAddress, item.vault));
     }
 
+    const scheduled = pending === ethers.constants.AddressZero ? null : ethers.utils.getAddress(pending);
     report.push({
       vault: ethers.utils.getAddress(item.vault),
       strategyProxy: ethers.utils.getAddress(proxyAddress),
@@ -295,7 +362,10 @@ async function buildUpgradeBatches({ provider, items, name, expectedSafe, create
       currentImpl: ethers.utils.getAddress(currentImpl),
       newImpl: ethers.utils.getAddress(item.newImpl),
       codeMatch,
-      alreadyScheduled: pending === ethers.constants.AddressZero ? null : ethers.utils.getAddress(pending),
+      // what upgrade() would move the proxy to if it were called now: null, newImpl, or another address
+      alreadyScheduled: scheduled,
+      scheduledIsNewImpl: scheduled !== null && scheduled.toLowerCase() === item.newImpl.toLowerCase(),
+      upgradeableAt: (await proxy.nextImplementationTimestamp()).toNumber(),
       delaySeconds: itemDelay,
       vaultFractionToInvest: `${numerator.toString()}/${denominator.toString()}`,
       stopInvesting: Boolean(item.stopInvesting),
@@ -331,11 +401,14 @@ module.exports = {
   ABI,
   buildUpgradeBatches,
   calculateChecksum,
+  codeHash,
   doHardWorkTx,
   encodeBatchTx,
   makeBatch,
   MULTI_SEND_CALL_ONLY,
+  mustSucceed,
   pauseInvestingTx,
+  redactUrls,
   safeExecParams,
   scheduleTx,
   setVaultFractionToInvestTx,
