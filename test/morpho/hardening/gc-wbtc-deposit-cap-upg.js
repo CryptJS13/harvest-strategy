@@ -2,7 +2,7 @@
 const Utils = require("../../utilities/Utils.js");
 const { impersonates, depositVault } = require("../../utilities/hh-utils.js");
 const {
-  AUDIT_BLOCK, forkAt, setTokenBalance, strategyState, upgradeInPlace, decodeEvents,
+  AUDIT_BLOCK, restoreFork, forkAt, setTokenBalance, strategyState, upgradeInPlace, decodeEvents,
 } = require("./upgrade-utils.js");
 
 const addresses = require("../../test-config.js");
@@ -40,6 +40,8 @@ describe("Mainnet Morpho GC WBTC: deposit refusal after an in-place upgrade", fu
     await web3.eth.sendTransaction({ from: accounts[9], to: governance, value: 10e18 });
     await setTokenBalance(underlying, farmer, depositAmount.times(2));
   });
+
+  after(restoreFork);
 
   it("The live implementation cannot complete a hard work after a deposit", async function() {
     const snapshot = await hre.network.provider.send("evm_snapshot", []);

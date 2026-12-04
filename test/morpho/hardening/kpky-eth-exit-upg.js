@@ -1,7 +1,7 @@
 // Utilities
 const Utils = require("../../utilities/Utils.js");
 const {
-  AUDIT_BLOCK, forkAt, fundEth, strategyState, upgradeInPlace, pinNextTimestamp, blockTimestamp,
+  AUDIT_BLOCK, restoreFork, forkAt, fundEth, strategyState, upgradeInPlace, pinNextTimestamp, blockTimestamp,
 } = require("./upgrade-utils.js");
 const { impersonates } = require("../../utilities/hh-utils.js");
 
@@ -43,6 +43,8 @@ describe("Mainnet Morpho KPKY ETH: exits shortly after a hard work, after an in-
     await impersonates([governance]);
     await fundEth(governance);
   });
+
+  after(restoreFork);
 
   // A hard work, then governance `withdrawAll` exactly `offset` seconds later.
   async function exitAfterHardWork(offset) {

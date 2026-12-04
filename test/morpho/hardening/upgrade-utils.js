@@ -19,6 +19,15 @@ async function forkAt(blockNumber) {
   });
 }
 
+// Puts the network back on the fork the repo config pins, so files that run after a hardening
+// file in the same process do not inherit its block or its state.
+async function restoreFork() {
+  await hre.network.provider.request({
+    method: "hardhat_reset",
+    params: [{ forking: { jsonRpcUrl: hre.network.config.forking.url, blockNumber: hre.network.config.forking.blockNumber } }],
+  });
+}
+
 async function fundEth(to) {
   const accounts = await web3.eth.getAccounts();
   await web3.eth.sendTransaction({ from: accounts[9], to, value: 10e18 });
@@ -113,6 +122,7 @@ async function blockTimestamp(receipt) {
 
 module.exports = {
   AUDIT_BLOCK,
+  restoreFork,
   deployFreshStrategy,
   pinNextTimestamp,
   blockTimestamp,
@@ -149,6 +159,8 @@ function roundTripSuite({ title, vaultAddress, underlyingAddress, StrategyArtifa
       controller = await IController.at(addresses.Controller);
       await setTokenBalance(underlying, farmer, deposit);
     });
+
+    after(restoreFork);
 
     it("Upgrades in place without moving the share price", async function() {
       const liveStrategy = await StrategyArtifact.at(await vault.strategy());

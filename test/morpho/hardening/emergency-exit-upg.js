@@ -1,7 +1,7 @@
 // Utilities
 const Utils = require("../../utilities/Utils.js");
 const {
-  AUDIT_BLOCK, forkAt, strategyState, upgradeInPlace, decodeEvents, deployFreshStrategy,
+  AUDIT_BLOCK, restoreFork, forkAt, strategyState, upgradeInPlace, decodeEvents, deployFreshStrategy,
 } = require("./upgrade-utils.js");
 
 const addresses = require("../../test-config.js");
@@ -33,6 +33,8 @@ function emergencyExitSuite({ title, vaultAddress, StrategyArtifact, backlog, wa
       controller = await IController.at(addresses.Controller);
       underlying = await IERC20.at(await vault.underlying());
     });
+
+    after(restoreFork);
 
     it("Upgrades in place without moving the share price", async function() {
       const liveStrategy = await StrategyArtifact.at(await vault.strategy());
@@ -114,8 +116,10 @@ function emergencyExitSuite({ title, vaultAddress, StrategyArtifact, backlog, wa
       const left = new BigNumber(await underlying.balanceOf(strategy.address));
       const fee = new BigNumber(await strategy.pendingFee());
       console.log("retired strategy keeps", left.toFixed(), "pendingFee", fee.toFixed());
-      Utils.assertBNGte(fee, left);
-      Utils.assertBNGte(new BigNumber(await strategy.feeFloor()), fee);
+      // the exit left no shares, so the migration's withdrawAllToVault pays the above-floor fee
+      // out of idle and hands over the rest: nothing at all stays behind
+      Utils.assertBNEq(left, 0);
+      Utils.assertBNEq(fee, 0);
       Utils.assertBNGte(new BigNumber(await vault.underlyingBalanceWithInvestment()), totalBefore);
       Utils.assertBNGt(new BigNumber(await vault.getPricePerFullShare()), 0);
     });
