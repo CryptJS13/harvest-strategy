@@ -22,4 +22,9 @@ contract FluidLendStrategyMainnet_USDT is FluidLendStrategy {
       weth
     );
   }
+
+  // twice Fluid's minimum operate amount for USDT (1e4), as a margin for rounding
+  function minPosition() public pure override returns (uint256) {
+    return 2e4;
+  }
 }

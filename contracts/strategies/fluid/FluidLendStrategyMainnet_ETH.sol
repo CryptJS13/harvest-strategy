@@ -22,4 +22,9 @@ contract FluidLendStrategyMainnet_ETH is FluidLendStrategy {
       weth
     );
   }
+
+  // twice Fluid's minimum operate amount for WETH (1e12 wei), as a margin for rounding
+  function minPosition() public pure override returns (uint256) {
+    return 2e12;
+  }
 }

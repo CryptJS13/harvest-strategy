@@ -22,4 +22,9 @@ contract FluidLendStrategyMainnet_USDC is FluidLendStrategy {
       weth
     );
   }
+
+  // twice Fluid's minimum operate amount for USDC (1e4), as a margin for rounding
+  function minPosition() public pure override returns (uint256) {
+    return 2e4;
+  }
 }
